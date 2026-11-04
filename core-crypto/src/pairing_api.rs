@@ -18,6 +18,7 @@ pub fn generate_sas_code(
     shared_secret: Vec<u8>,
 ) -> Result<String, KyberError> {
     ensure_panic_hook_installed();
+    let shared_secret = zeroize::Zeroizing::new(shared_secret);
     crypto::generate_sas_code(&host_pk, &client_pk, &shared_secret)
 }
 
@@ -60,6 +61,7 @@ pub fn generate_path_challenge_tokens(
     session_key: Vec<u8>,
 ) -> Result<PathChallengeResult, KyberError> {
     ensure_panic_hook_installed();
+    let session_key = zeroize::Zeroizing::new(session_key);
     if session_key.len() != 32 {
         return Err(KyberError::InvalidKeyLength {
             expected: 32,
@@ -80,6 +82,7 @@ pub fn verify_path_response_token(
     response_token: String,
 ) -> Result<bool, KyberError> {
     ensure_panic_hook_installed();
+    let session_key = zeroize::Zeroizing::new(session_key);
     if session_key.len() != 32 {
         return Err(KyberError::InvalidKeyLength {
             expected: 32,

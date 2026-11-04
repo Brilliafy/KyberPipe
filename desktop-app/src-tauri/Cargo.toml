@@ -40,6 +40,7 @@ arti-client = { version = "0.44", optional = true }
 tokio-util = "0.7"
 directories = "5.0"
 sha2 = "0.10"
+subtle = "2.5"
 libc = "0.2"
 rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
 # Mozilla root store for the HTTPS automation-feed path (audit F17 fix). The

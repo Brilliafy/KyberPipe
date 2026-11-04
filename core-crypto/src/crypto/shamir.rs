@@ -285,8 +285,14 @@ pub fn reconstruct_secret_shamir(shares: &[Vec<u8>], k: usize) -> Result<Vec<u8>
             ));
         }
     }
-    // Validate distinct x coordinates — duplicate x causes division-by-zero in GF(256)
+    // Validate distinct and non-zero x coordinates — duplicate x causes division-by-zero,
+    // and x=0 evaluates f(0) which is reserved for the secret itself.
     let mut x_coords: Vec<u8> = shares.iter().take(k).map(|s| s[0]).collect();
+    if x_coords.contains(&0) {
+        return Err(KyberError::CryptoError(
+            "Invalid x coordinate: 0 is reserved for secret evaluation in Shamir sharing".into(),
+        ));
+    }
     x_coords.sort();
     for i in 1..x_coords.len() {
         if x_coords[i] == x_coords[i - 1] {
@@ -558,5 +564,11 @@ mod tests {
         assert!(reconstruct_secret_shamir(&empty_shares, 2).is_err());
         let two_byte_shares = vec![vec![1, 2], vec![2, 3]];
         assert!(reconstruct_secret_shamir(&two_byte_shares, 2).is_err());
+    }
+
+    #[test]
+    fn test_zero_x_coordinate_rejected() {
+        let shares = vec![vec![0, 2, 42], vec![1, 2, 43]];
+        assert!(reconstruct_secret_shamir(&shares, 2).is_err());
     }
 }

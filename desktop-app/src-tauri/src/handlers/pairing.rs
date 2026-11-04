@@ -6,11 +6,22 @@ use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use subtle::ConstantTimeEq;
+
 // AUDIT #20 (structural decomposition): the wire codec and the rate policy now
 // live in their own modules (`pairing_wire`, `pairing_policy`) so the frame
 // decoder and the rate limiter change independently of the KEM/phase logic.
 pub(crate) use crate::handlers::pairing_policy::check_pairing_rate_limit;
 pub(crate) use crate::handlers::pairing_wire::decode_binary_pairing_frame;
+
+/// Constant-time comparison for strings / hex tokens to mitigate timing side-channels.
+fn ct_eq_str(a: &str, b: &str) -> bool {
+    if a.len() != b.len() {
+        false
+    } else {
+        bool::from(a.as_bytes().ct_eq(b.as_bytes()))
+    }
+}
 
 /// Typed pairing request — supports both raw binary payload bytes and JSON fallback
 #[derive(Deserialize)]
@@ -261,7 +272,7 @@ pub(crate) async fn handle_pairing(
     // binary path land here with their format's nonce, and both must satisfy
     // the identical QR-bound check. A missing or mismatched nonce is rejected
     // exactly like the JSON path always was — no nonce bypass for binary.
-    if supplied_nonce.is_empty() || supplied_nonce != expected_nonce {
+    if supplied_nonce.is_empty() || !ct_eq_str(&supplied_nonce, &expected_nonce) {
         s.add_log(
             "[Pairing] Rejected: pairing QR nonce mismatch — possible blind race".to_string(),
         );
@@ -341,7 +352,7 @@ pub(crate) async fn handle_pairing(
         // violation and the pairing is rejected.
         if sas_code.is_empty()
             || supplied_sas_hex.is_empty()
-            || supplied_sas_hex != sas_code
+            || !ct_eq_str(&supplied_sas_hex, &sas_code)
         {
             s.add_log(
                 "[Pairing] Rejected: phone SAS echo missing or does not match the server-computed SAS (audit finding #10)"
@@ -360,7 +371,7 @@ pub(crate) async fn handle_pairing(
         // used ONLY as a cross-check and must equal the connection
         // hash; a mismatch is a protocol violation (the client is
         // not presenting the identity it claims).
-        if !cert_hash.is_empty() && !peer_cert_hash.is_empty() && cert_hash != peer_cert_hash {
+        if !cert_hash.is_empty() && !peer_cert_hash.is_empty() && !ct_eq_str(&cert_hash, &peer_cert_hash) {
             s.add_log(
                 "[Pairing] Rejected: client-claimed cert hash does not match the TLS-presented certificate".to_string(),
             );

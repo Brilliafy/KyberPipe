@@ -461,7 +461,7 @@ pub fn get_or_reconnect_for(peer_key: &str) -> Result<Connection, KyberError> {
 
     {
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        guard.state = ReconnectState::Done;
+        guard.state = ReconnectState::Idle;
     }
     cvar.notify_all();
     result

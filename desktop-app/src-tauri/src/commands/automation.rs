@@ -42,20 +42,41 @@ fn is_private_or_restricted(addr: &std::net::IpAddr) -> bool {
             false
         }
         std::net::IpAddr::V6(v6) => {
-            // ::1 (loopback)
-            if *v6 == std::net::Ipv6Addr::LOCALHOST {
+            // ::1 (loopback) or :: (unspecified)
+            if *v6 == std::net::Ipv6Addr::LOCALHOST || *v6 == std::net::Ipv6Addr::UNSPECIFIED {
                 return true;
+            }
+            // Extract and validate IPv4-mapped IPv6 addresses (::ffff:a.b.c.d)
+            if let Some(v4_mapped) = v6.to_ipv4_mapped() {
+                return is_private_or_restricted(&std::net::IpAddr::V4(v4_mapped));
+            }
+            // IPv4-compatible IPv6 (deprecated ::a.b.c.d)
+            if v6.segments()[..6] == [0, 0, 0, 0, 0, 0] {
+                let v4 = std::net::Ipv4Addr::new(
+                    (v6.segments()[6] >> 8) as u8,
+                    (v6.segments()[6] & 0xFF) as u8,
+                    (v6.segments()[7] >> 8) as u8,
+                    (v6.segments()[7] & 0xFF) as u8,
+                );
+                return is_private_or_restricted(&std::net::IpAddr::V4(v4));
             }
             // fe80::/10 (link-local)
             let segments = v6.segments();
             if segments[0] & 0xFFC0 == 0xFE80 {
                 return true;
             }
-            // fd00::/8 (unique local)
-            if segments[0] & 0xFF00 == 0xFD00 {
+            // fc00::/7 / fd00::/8 (unique local)
+            if segments[0] & 0xFE00 == 0xFC00 {
                 return true;
             }
-            // ::ffff:0:0/96 (IPv4-mapped)
+            // 2001:db8::/32 (documentation)
+            if segments[0] == 0x2001 && segments[1] == 0x0DB8 {
+                return true;
+            }
+            // 100::/64 (discard-only)
+            if segments[0] == 0x0100 && segments[1] == 0 {
+                return true;
+            }
             false
         }
     }
@@ -121,6 +142,9 @@ fn resolve_feed_endpoint(url: &str) -> Result<(String, u16, String, std::net::So
     Ok((host.to_string(), port, path.to_string(), first_addr))
 }
 
+/// Maximum allowed automation feed response body (512 KiB) to prevent memory exhaustion (DoS).
+const MAX_FEED_RESPONSE_BYTES: usize = 512 * 1024;
+
 /// Plaintext HTTP fetch (legacy path, kept for `http://` feeds).
 fn native_http_fetch_plain(
     host: &str,
@@ -146,9 +170,16 @@ fn native_http_fetch_plain(
         .map_err(|e| format!("Write failed: {e}"))?;
 
     let mut response = Vec::new();
-    stream
+    (&mut stream)
+        .take((MAX_FEED_RESPONSE_BYTES + 1) as u64)
         .read_to_end(&mut response)
         .map_err(|e| format!("Read failed: {e}"))?;
+
+    if response.len() > MAX_FEED_RESPONSE_BYTES {
+        return Err(format!(
+            "Automation feed response exceeded maximum allowed limit of {MAX_FEED_RESPONSE_BYTES} bytes"
+        ));
+    }
 
     extract_http_body(&response)
 }
@@ -215,7 +246,14 @@ fn native_https_fetch(
         loop {
             match conn.reader().read(&mut buf) {
                 Ok(0) => return extract_http_body(&response), // clean TLS close
-                Ok(n) => response.extend_from_slice(&buf[..n]),
+                Ok(n) => {
+                    if response.len().saturating_add(n) > MAX_FEED_RESPONSE_BYTES {
+                        return Err(format!(
+                            "Automation feed response exceeded maximum allowed limit of {MAX_FEED_RESPONSE_BYTES} bytes"
+                        ));
+                    }
+                    response.extend_from_slice(&buf[..n]);
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                 Err(e) => return Err(format!("HTTPS read error: {e}")),
             }

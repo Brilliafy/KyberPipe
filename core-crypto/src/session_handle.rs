@@ -54,12 +54,11 @@ impl SessionRegistry {
 
     fn evict_lru(&mut self) {
         // Skip pinned handles — only churny TRANSIENT handles are evictable
-        // (audit finding #23).
-        while let Some(oldest) = self.lru.pop_front() {
-            if !self.pinned.contains(&oldest) {
+        // (audit finding #23). Pinned handles must remain in the LRU queue.
+        if let Some(pos) = self.lru.iter().position(|h| !self.pinned.contains(h)) {
+            if let Some(oldest) = self.lru.remove(pos) {
                 self.keys.remove(&oldest);
                 self.fingerprints.remove(&oldest);
-                return;
             }
         }
     }
@@ -329,6 +328,29 @@ mod tests {
             session_key_destroy(h);
         }
         for h in extra {
+            session_key_destroy(h);
+        }
+    }
+
+    /// Regression: pinned handles must not be evicted and must remain tracked in LRU queue.
+    #[test]
+    fn test_pinned_handle_preserved_in_lru_and_not_evicted() {
+        let pinned_h = session_key_create(test_key(700)).unwrap();
+        assert!(session_key_pin(pinned_h));
+
+        let mut transient = Vec::new();
+        for i in 701..(701 + MAX_SESSION_KEYS as u16 + 10) {
+            transient.push(session_key_create(test_key(i)).unwrap());
+        }
+
+        assert!(session_key_get(pinned_h).is_some());
+        let reg = SESSION_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(reg.lru.iter().any(|&x| x == pinned_h));
+        assert!(reg.pinned.contains(&pinned_h));
+        drop(reg);
+
+        session_key_destroy(pinned_h);
+        for h in transient {
             session_key_destroy(h);
         }
     }

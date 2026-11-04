@@ -92,13 +92,16 @@ impl RatchetEncryptedMessage {
     pub fn from_binary(data: &[u8]) -> Result<Self, KyberError> {
         let mut cursor = 0usize;
         let mut take = |n: usize, what: &str| -> Result<&[u8], KyberError> {
-            if data.len() < cursor + n {
+            let end = cursor
+                .checked_add(n)
+                .ok_or_else(|| KyberError::SerializationError(format!("Integer overflow at {what}")))?;
+            if end > data.len() {
                 return Err(KyberError::SerializationError(format!(
                     "Ratchet TLV truncated at {what}"
                 )));
             }
-            let slice = &data[cursor..cursor + n];
-            cursor += n;
+            let slice = &data[cursor..end];
+            cursor = end;
             Ok(slice)
         };
         let version = take(1, "version")?[0];
@@ -108,27 +111,32 @@ impl RatchetEncryptedMessage {
             )));
         }
         let has_rekey = take(1, "has_rekey")?[0] != 0;
-        let mut read_bytes = |what: &str| -> Result<Vec<u8>, KyberError> {
+        let mut read_bytes = |what: &str, max_len: usize| -> Result<Vec<u8>, KyberError> {
             let len = u32::from_be_bytes(take(4, what)?.try_into().unwrap()) as usize;
+            if len > max_len {
+                return Err(KyberError::SerializationError(format!(
+                    "Ratchet TLV field '{what}' exceeds maximum size: {len} > {max_len}"
+                )));
+            }
             Ok(take(len, what)?.to_vec())
         };
-        let nonce = read_bytes("nonce")?;
+        let nonce = read_bytes("nonce", 12)?;
         if nonce.len() != 12 {
             return Err(KyberError::SerializationError(format!(
                 "Ratchet TLV nonce has invalid length: expected 12, got {}",
                 nonce.len()
             )));
         }
-        let ciphertext = read_bytes("ciphertext")?;
+        let ciphertext = read_bytes("ciphertext", crate::quic_app::MAX_MESSAGE_SIZE)?;
         if ciphertext.is_empty() {
             return Err(KyberError::SerializationError(
                 "Ratchet TLV ciphertext cannot be empty".into(),
             ));
         }
         let (rekey_x25519_pk, rekey_mlkem_pk, rekey_ciphertext) = if has_rekey {
-            let x = read_bytes("rekey_x")?;
-            let m = read_bytes("rekey_m")?;
-            let ct = read_bytes("rekey_ct")?;
+            let x = read_bytes("rekey_x", 32)?;
+            let m = read_bytes("rekey_m", 1184)?;
+            let ct = read_bytes("rekey_ct", 2048)?;
             // Audit finding #23: reject zero-length rekey fields — an empty
             // payload would decode as Some(vec![]) and poison the rekey-aware
             // dispatch. A legitimate payload always has non-empty fields.
@@ -141,6 +149,12 @@ impl RatchetEncryptedMessage {
                 return Err(KyberError::SerializationError(format!(
                     "Ratchet TLV rekey_x has invalid length: expected 32, got {}",
                     x.len()
+                )));
+            }
+            if m.len() != 1184 {
+                return Err(KyberError::SerializationError(format!(
+                    "Ratchet TLV rekey_m has invalid length: expected 1184, got {}",
+                    m.len()
                 )));
             }
             (Some(x), Some(m), Some(ct))
@@ -276,5 +290,24 @@ mod golden_tests {
         trailing.extend_from_slice(&[0u8; 4]);
         trailing.extend_from_slice(&[0x99, 0x99]); // 2 trailing bytes
         assert!(RatchetEncryptedMessage::from_binary(&trailing).is_err());
+
+        // Integer overflow in length field (e.g. u32::MAX)
+        let mut overflow_frame = vec![0x01, 0x00];
+        overflow_frame.extend_from_slice(&u32::MAX.to_be_bytes());
+        assert!(RatchetEncryptedMessage::from_binary(&overflow_frame).is_err());
+
+        // Rekey mlkem length != 1184
+        let mut invalid_mlkem = vec![0x01, 0x01];
+        invalid_mlkem.extend_from_slice(&12u32.to_be_bytes());
+        invalid_mlkem.extend_from_slice(&[0u8; 12]);
+        invalid_mlkem.extend_from_slice(&4u32.to_be_bytes());
+        invalid_mlkem.extend_from_slice(&[0u8; 4]);
+        invalid_mlkem.extend_from_slice(&32u32.to_be_bytes());
+        invalid_mlkem.extend_from_slice(&[0u8; 32]);
+        invalid_mlkem.extend_from_slice(&100u32.to_be_bytes()); // invalid mlkem len
+        invalid_mlkem.extend_from_slice(&[0u8; 100]);
+        invalid_mlkem.extend_from_slice(&1088u32.to_be_bytes());
+        invalid_mlkem.extend_from_slice(&[0u8; 1088]);
+        assert!(RatchetEncryptedMessage::from_binary(&invalid_mlkem).is_err());
     }
 }

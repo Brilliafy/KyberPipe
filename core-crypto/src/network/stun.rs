@@ -117,7 +117,7 @@ pub(crate) fn parse_stun_response(
 
         match attr_type {
             0x0001 => {
-                // MAPPED-ADDRESS
+                // MAPPED-ADDRESS (RFC 5389 §15.1)
                 if attr_len >= 8 {
                     let family = attr_value[1];
                     let port = u16::from_be_bytes([attr_value[2], attr_value[3]]);
@@ -129,18 +129,23 @@ pub(crate) fn parse_stun_response(
                             attr_value[7],
                         );
                         mapped_addr = Some(SocketAddr::new(std::net::IpAddr::V4(ip), port));
+                    } else if family == 2 && attr_len >= 20 {
+                        let mut ip_bytes = [0u8; 16];
+                        ip_bytes.copy_from_slice(&attr_value[4..20]);
+                        let ip = std::net::Ipv6Addr::from(ip_bytes);
+                        mapped_addr = Some(SocketAddr::new(std::net::IpAddr::V6(ip), port));
                     }
                 }
             }
             0x0020 => {
-                // XOR-MAPPED-ADDRESS (preferred over MAPPED-ADDRESS)
+                // XOR-MAPPED-ADDRESS (preferred over MAPPED-ADDRESS, RFC 5389 §15.2)
                 if attr_len >= 8 {
                     let family = attr_value[1];
                     let xport = u16::from_be_bytes([attr_value[2], attr_value[3]]);
-                    let port = xport ^ 0x2112; // XOR port with magic cookie
+                    let port = xport ^ 0x2112; // XOR port with magic cookie high 16 bits
+                    let cookie_bytes = 0x2112A442u32.to_be_bytes();
                     if family == 1 {
                         let xip = [attr_value[4], attr_value[5], attr_value[6], attr_value[7]];
-                        let cookie_bytes = 0x2112A442u32.to_be_bytes();
                         let ip = std::net::Ipv4Addr::new(
                             xip[0] ^ cookie_bytes[0],
                             xip[1] ^ cookie_bytes[1],
@@ -148,6 +153,18 @@ pub(crate) fn parse_stun_response(
                             xip[3] ^ cookie_bytes[3],
                         );
                         mapped_addr = Some(SocketAddr::new(std::net::IpAddr::V4(ip), port));
+                    } else if family == 2 && attr_len >= 20 {
+                        let mut ip_bytes = [0u8; 16];
+                        for i in 0..16 {
+                            let xor_key = if i < 4 {
+                                cookie_bytes[i]
+                            } else {
+                                cached_tx_id[i - 4]
+                            };
+                            ip_bytes[i] = attr_value[4 + i] ^ xor_key;
+                        }
+                        let ip = std::net::Ipv6Addr::from(ip_bytes);
+                        mapped_addr = Some(SocketAddr::new(std::net::IpAddr::V6(ip), port));
                     }
                 }
             }
@@ -300,5 +317,43 @@ mod tests {
         let err = parse_stun_response(&msg, &wrong_tx_id).unwrap_err();
         assert!(matches!(err, KyberError::NetworkError(_)));
         assert!(err.to_string().contains("transaction ID mismatch"));
+    }
+
+    #[test]
+    fn test_parse_stun_response_ipv6_xor_mapped() {
+        use std::net::Ipv6Addr;
+        let tx_id = [0x55u8; 12];
+        let expected_ip = Ipv6Addr::new(0x2001, 0x0db8, 0x85a3, 0x0000, 0x0000, 0x8a2e, 0x0370, 0x7334);
+        let expected_port = 45678;
+
+        let mut msg = Vec::new();
+        msg.extend_from_slice(&0x0101u16.to_be_bytes());
+        msg.extend_from_slice(&0x0018u16.to_be_bytes()); // length: 24 bytes (header 4 + value 20)
+        msg.extend_from_slice(&0x2112A442u32.to_be_bytes());
+        msg.extend_from_slice(&tx_id);
+
+        // XOR-MAPPED-ADDRESS (0x0020), length 20
+        msg.extend_from_slice(&0x0020u16.to_be_bytes());
+        msg.extend_from_slice(&0x0014u16.to_be_bytes());
+        msg.push(0x00); // reserved
+        msg.push(0x02); // IPv6 family
+        let xport: u16 = expected_port ^ 0x2112;
+        msg.extend_from_slice(&xport.to_be_bytes());
+
+        let cookie_bytes = 0x2112A442u32.to_be_bytes();
+        let raw_ip = expected_ip.octets();
+        let mut xip = [0u8; 16];
+        for i in 0..16 {
+            let xor_key = if i < 4 {
+                cookie_bytes[i]
+            } else {
+                tx_id[i - 4]
+            };
+            xip[i] = raw_ip[i] ^ xor_key;
+        }
+        msg.extend_from_slice(&xip);
+
+        let parsed = parse_stun_response(&msg, &tx_id).expect("valid IPv6 STUN response");
+        assert_eq!(parsed, SocketAddr::new(IpAddr::V6(expected_ip), expected_port));
     }
 }
