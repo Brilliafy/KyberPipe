@@ -123,7 +123,7 @@ pub fn connection_peer_cert_hash(conn: &quinn::Connection) -> Option<String> {
 /// Store a new server endpoint, returning the old one (if any) for cleanup.
 fn store_server_endpoint(ep: Endpoint) -> Option<Endpoint> {
     let cell = SERVER_ENDPOINT.get_or_init(|| std::sync::Mutex::new(None));
-    let mut guard = cell.lock().unwrap();
+    let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
     let old = guard.take();
     *guard = Some(ep);
     old
@@ -177,7 +177,7 @@ pub fn set_pinned_client_cert(hash: String) {
     *PINNED_CLIENT_CERT
         .get_or_init(|| std::sync::Mutex::new(None))
         .lock()
-        .unwrap() = Some(hash.clone());
+        .unwrap_or_else(|e| e.into_inner()) = Some(hash.clone());
     // AUDIT FINDING #4: seed the TLS allowlist with the first paired device so
     // bind_server's verifier admits it.
     register_allowed_client_cert(hash);

@@ -346,6 +346,7 @@ pub async fn run_server_dispatch(
                                             },
                                         )
                                         .await;
+                                        let _ = send.finish();
                                         return;
                                     }
                                     // AUDIT #17: enforce the pairing body cap from
@@ -369,6 +370,7 @@ pub async fn run_server_dispatch(
                                             },
                                         )
                                         .await;
+                                        let _ = send.finish();
                                         return;
                                     }
                                     // Authorized: now read the (bounded) body and
@@ -430,6 +432,7 @@ pub async fn run_server_dispatch(
                                         &mut send, &response,
                                     )
                                     .await;
+                                    let _ = send.finish();
                                     if poll_stream && sent.is_ok() && !peer_id.is_empty() {
                                         let _ = core_crypto::ratchet_consume_rekey_ack(peer_id);
                                     }
