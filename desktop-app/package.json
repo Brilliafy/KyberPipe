@@ -9,22 +9,21 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "ci:local": "bash ../scripts/ci-local.sh"
-
   },
   "dependencies": {
-    "@lucide/vue": "^1.25.0",
-    "@tauri-apps/api": "^2",
-    "pako": "^3.0.1",
+    "@lucide/vue": "^1.65.0",
+    "@tauri-apps/api": "^2.12.4",
+    "pako": "^3.0.3",
     "qrcode": "^1.5.4",
-    "vue": "^3.5.13"
+    "vue": "^3.5.44"
   },
   "devDependencies": {
-    "@tauri-apps/cli": "^2",
+    "@tauri-apps/cli": "^2.12.4",
     "@types/pako": "^2.0.4",
     "@types/qrcode": "^1.5.6",
-    "@vitejs/plugin-vue": "^5.2.1",
-    "typescript": "~5.6.2",
-    "vite": "^6.0.3",
-    "vue-tsc": "^2.1.10"
+    "@vitejs/plugin-vue": "^5.2.4",
+    "typescript": "~5.6.3",
+    "vite": "^6.4.5",
+    "vue-tsc": "^2.2.12"
   }
 }

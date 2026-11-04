@@ -487,7 +487,7 @@ mod keyring_tests {
     }
 
     /// The stored payload must be the plaintext secret (hex), not an encrypted
-    /// blob — this is what generate_shamir_recovery_shares already assumes when
+    /// blob: this is what generate_shamir_recovery_shares already assumes when
     /// it hex-decodes the keyring entry directly.
     #[test]
     fn test_keyring_does_not_double_encrypt() {

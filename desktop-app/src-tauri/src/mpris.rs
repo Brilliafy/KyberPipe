@@ -199,7 +199,7 @@ impl MprisPlayer {
 }
 
 pub fn start_mpris_service(state: Arc<AppState>) {
-    tokio::spawn(async move {
+    tauri::async_runtime::spawn(async move {
         let root = MprisRoot { state: state.clone() };
         let player = MprisPlayer { state };
         let conn_res = zbus::connection::Builder::session()
@@ -210,7 +210,7 @@ pub fn start_mpris_service(state: Arc<AppState>) {
         match conn_res {
             Ok(builder) => match builder.build().await {
                 Ok(_conn) => {
-                    tracing::info!("[MPRIS] Registered D-Bus service org.mpris.MediaPlayer2.kyberpipe");
+                    eprintln!("[MPRIS] Registered D-Bus service org.mpris.MediaPlayer2.kyberpipe");
                     std::future::pending::<()>().await;
                 }
                 Err(e) => {

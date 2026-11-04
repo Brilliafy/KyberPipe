@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tracing::{info, warn};
+
 
 pub fn get_ipc_socket_path() -> PathBuf {
     let uid = unsafe { libc::getuid() };
@@ -19,31 +19,34 @@ pub fn start_ipc_server(state: Arc<AppState>) {
         let _ = std::fs::remove_file(&socket_path);
     }
 
-    tokio::spawn(async move {
+    tauri::async_runtime::spawn(async move {
+        eprintln!("[IPC] Binding Unix domain socket at {:?}", socket_path);
         let listener = match UnixListener::bind(&socket_path) {
-            Ok(l) => l,
+            Ok(l) => {
+                eprintln!("[IPC] Bound Unix domain socket at {:?}", socket_path);
+                l
+            }
             Err(e) => {
-                warn!("[IPC] Failed to bind Unix domain socket at {:?}: {e}", socket_path);
+                eprintln!("[IPC] Failed to bind Unix domain socket at {:?}: {e}", socket_path);
                 return;
             }
         };
 
         // Strict 0600 permissions: accessible only by this specific local user (zero-trust IPC)
         let _ = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600));
-        info!("[IPC] Local Unix domain socket listener active at {:?}", socket_path);
 
         loop {
             match listener.accept().await {
                 Ok((stream, _)) => {
                     let state = state.clone();
-                    tokio::spawn(async move {
+                    tauri::async_runtime::spawn(async move {
                         if let Err(e) = handle_ipc_client(stream, state).await {
                             tracing::debug!("[IPC] Client session closed: {e}");
                         }
                     });
                 }
                 Err(e) => {
-                    warn!("[IPC] Accept failed: {e}");
+                    eprintln!("[IPC] Accept failed: {e}");
                     break;
                 }
             }
