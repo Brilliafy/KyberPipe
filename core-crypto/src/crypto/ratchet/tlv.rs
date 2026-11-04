@@ -67,6 +67,22 @@ impl RatchetEncryptedMessage {
                 )));
             }
         }
+        if let Some(m) = &self.rekey_mlkem_pk {
+            if m.len() != 1184 {
+                return Err(KyberError::SerializationError(format!(
+                    "Ratchet TLV rekey_m has invalid length: expected 1184, got {}",
+                    m.len()
+                )));
+            }
+        }
+        if let Some(ct) = &self.rekey_ciphertext {
+            if ct.is_empty() || ct.len() > 2048 {
+                return Err(KyberError::SerializationError(format!(
+                    "Ratchet TLV rekey_ct has invalid length: {}",
+                    ct.len()
+                )));
+            }
+        }
         let has_rekey = present == 3;
         let mut buf = Vec::with_capacity(6 + self.nonce.len() + self.ciphertext.len() + 48);
         buf.push(0x01); // version

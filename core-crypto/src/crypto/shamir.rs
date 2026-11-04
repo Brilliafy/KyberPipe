@@ -275,12 +275,22 @@ pub fn reconstruct_secret_shamir(shares: &[Vec<u8>], k: usize) -> Result<Vec<u8>
     if shares[0].len() <= 2 {
         return Err(KyberError::CryptoError("Share data too short".into()));
     }
-    let secret_len = shares[0].len() - 2;
-    // Validate all shares have consistent length
+    let embedded_k = shares[0][1] as usize;
+    if embedded_k != k {
+        return Err(KyberError::CryptoError(format!(
+            "Threshold parameter mismatch: shares require threshold {embedded_k}, but k={k} requested"
+        )));
+    }
+    // Validate all shares have consistent length and threshold
     for share in shares {
         if share.len() != shares[0].len() {
             return Err(KyberError::CryptoError(
                 "Share length mismatch — shares must be from the same split".into(),
+            ));
+        }
+        if share[1] as usize != embedded_k {
+            return Err(KyberError::CryptoError(
+                "Share threshold mismatch — shares must be from the same split".into(),
             ));
         }
     }
@@ -300,6 +310,7 @@ pub fn reconstruct_secret_shamir(shares: &[Vec<u8>], k: usize) -> Result<Vec<u8>
             ));
         }
     }
+    let secret_len = shares[0].len() - 2;
     let mut secret = Vec::with_capacity(secret_len);
 
     for byte_idx in 0..secret_len {
@@ -575,5 +586,18 @@ mod tests {
     fn test_zero_x_coordinate_rejected() {
         let shares = vec![vec![0, 2, 42], vec![1, 2, 43]];
         assert!(reconstruct_secret_shamir(&shares, 2).is_err());
+    }
+
+    #[test]
+    fn test_threshold_mismatch_rejected() {
+        let secret = b"threshold-test-secret";
+        #[allow(deprecated)]
+        let shares = split_secret_shamir(secret, 3, 4).unwrap();
+        // Requesting reconstruction with k=2 on shares created with k=3 must fail.
+        assert!(reconstruct_secret_shamir(&shares[0..2], 2).is_err());
+        // Differing threshold bytes across shares must fail.
+        let mut mixed = vec![shares[0].clone(), shares[1].clone()];
+        mixed[1][1] = 2;
+        assert!(reconstruct_secret_shamir(&mixed, 3).is_err());
     }
 }

@@ -374,21 +374,21 @@ impl DoubleRatchetState {
                     self.incoming_proposal.attached_at_mono = None;
                 }
                 let hk2 = Hkdf::<Sha256>::new(Some(&self.root_key), &ss);
-                let mut new_root = [0u8; 32];
-                let mut new_send = [0u8; 32];
-                let mut new_recv = [0u8; 32];
-                hk2.expand(b"kyberpipe-next-root-key", &mut new_root)
+                let mut new_root: Zeroizing<[u8; 32]> = Zeroizing::new([0u8; 32]);
+                let mut new_send: Zeroizing<[u8; 32]> = Zeroizing::new([0u8; 32]);
+                let mut new_recv: Zeroizing<[u8; 32]> = Zeroizing::new([0u8; 32]);
+                hk2.expand(b"kyberpipe-next-root-key", &mut *new_root)
                     .map_err(|e| KyberError::CryptoError(e.to_string()))?;
-                hk2.expand(b"kyberpipe-next-send-chain-from-rekey", &mut new_send)
+                hk2.expand(b"kyberpipe-next-send-chain-from-rekey", &mut *new_send)
                     .map_err(|e| KyberError::CryptoError(e.to_string()))?;
-                hk2.expand(b"kyberpipe-next-recv-chain-from-rekey", &mut new_recv)
+                hk2.expand(b"kyberpipe-next-recv-chain-from-rekey", &mut *new_recv)
                     .map_err(|e| KyberError::CryptoError(e.to_string()))?;
                 // The peer (rekey sender) will send on new_send and receive on new_recv.
                 // As the receiver we swap: our receiving chain is the peer's send chain
                 // and our sending chain is the peer's recv chain.
-                self.incoming_proposal.root_key = Some(new_root);
-                self.incoming_proposal.sending_chain_key = Some(new_recv);
-                self.incoming_proposal.receiving_chain_key = Some(new_send);
+                self.incoming_proposal.root_key = Some(*new_root);
+                self.incoming_proposal.sending_chain_key = Some(*new_recv);
+                self.incoming_proposal.receiving_chain_key = Some(*new_send);
                 // Defer peer-key adoption and the generation bump until commit.
                 self.incoming_proposal.peer_x25519_pk = Some(*xpk);
                 self.incoming_proposal.peer_mlkem_pk = Some(mpk.to_vec());

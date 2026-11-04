@@ -124,7 +124,7 @@ pub fn decapsulate_pq_secret(
             got: my_x25519_sk.len() as u64,
         });
     }
-    let mut x25519_sk_arr = [0u8; 32];
+    let mut x25519_sk_arr: zeroize::Zeroizing<[u8; 32]> = zeroize::Zeroizing::new([0u8; 32]);
     x25519_sk_arr.copy_from_slice(&my_x25519_sk);
     let mut my_x25519_sk = my_x25519_sk;
     my_x25519_sk.zeroize();
@@ -147,7 +147,9 @@ pub fn decapsulate_pq_secret(
 /// Crate-internal only; the Android companion uses `derive_session_key_handle`.
 pub fn derive_session_key(shared_secret: Vec<u8>, salt: Vec<u8>) -> Result<Vec<u8>, KyberError> {
     ensure_panic_hook_installed();
+    let mut shared_secret = shared_secret;
     let derived = crypto::derive_session_key(&shared_secret, &salt, b"kyberpipe-hybrid-session")?;
+    shared_secret.zeroize();
     Ok(derived.to_vec())
 }
 

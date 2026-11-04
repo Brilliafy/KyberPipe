@@ -76,11 +76,13 @@ pub fn store_pairing_keypair_to_keyring(pair: &core_crypto::PqKeyPair) {
 
 /// Load the persisted pairing keypair from the OS keyring, if present.
 pub fn load_pairing_keypair_from_keyring() -> Option<core_crypto::PqKeyPair> {
-    let stored = keyring::Entry::new("kyberpipe", KEYRING_PAIRING_KEYPAIR)
+    use zeroize::Zeroize;
+    let mut stored = keyring::Entry::new("kyberpipe", KEYRING_PAIRING_KEYPAIR)
         .ok()?
         .get_password()
         .ok()?;
     let v: serde_json::Value = serde_json::from_str(&stored).ok()?;
+    stored.zeroize();
     let pk = hex::decode(v.get("x25519_pk")?.as_str()?).ok()?;
     let sk = hex::decode(v.get("x25519_sk")?.as_str()?).ok()?;
     let mpk = hex::decode(v.get("mlkem_pk")?.as_str()?).ok()?;
@@ -174,13 +176,16 @@ pub fn snapshot_key_from_keyring() -> Option<String> {
 
 /// Derive the snapshot wrap key from the INDEPENDENT snapshot key bytes.
 pub(crate) fn wrap_key(snapshot_key_hex: &str) -> Option<[u8; 32]> {
-    let bytes = hex::decode(snapshot_key_hex).ok()?;
-    core_crypto::crypto::derive_session_key(
+    let mut bytes = hex::decode(snapshot_key_hex).ok()?;
+    let key = core_crypto::crypto::derive_session_key(
         &bytes,
         b"kyberpipe-ratchet-persist-salt",
         b"kyberpipe-ratchet-snapshot-v1",
     )
-    .ok()
+    .ok();
+    use zeroize::Zeroize;
+    bytes.zeroize();
+    key
 }
 
 /// Domain-separated wrap-key context for the notification/SMS history store
@@ -188,13 +193,16 @@ pub(crate) fn wrap_key(snapshot_key_hex: &str) -> Option<[u8; 32]> {
 /// key here than for ratchet snapshots, so the two stores never share a
 /// (key, purpose) derivation context.
 fn notif_wrap_key(snapshot_key_hex: &str) -> Option<[u8; 32]> {
-    let bytes = hex::decode(snapshot_key_hex).ok()?;
-    core_crypto::crypto::derive_session_key(
+    let mut bytes = hex::decode(snapshot_key_hex).ok()?;
+    let key = core_crypto::crypto::derive_session_key(
         &bytes,
         b"kyberpipe-notif-persist-salt",
         b"kyberpipe-notif-store-v1",
     )
-    .ok()
+    .ok();
+    use zeroize::Zeroize;
+    bytes.zeroize();
+    key
 }
 
 /// Domain-separated wrap-key context for settings media fields (audit P3-3):
@@ -202,13 +210,16 @@ fn notif_wrap_key(snapshot_key_hex: &str) -> Option<[u8; 32]> {
 /// store and the notification store, so no two stores share a
 /// (key, purpose) derivation context.
 fn settings_media_wrap_key(snapshot_key_hex: &str) -> Option<[u8; 32]> {
-    let bytes = hex::decode(snapshot_key_hex).ok()?;
-    core_crypto::crypto::derive_session_key(
+    let mut bytes = hex::decode(snapshot_key_hex).ok()?;
+    let key = core_crypto::crypto::derive_session_key(
         &bytes,
         b"kyberpipe-settings-media-salt",
         b"kyberpipe-settings-media-v1",
     )
-    .ok()
+    .ok();
+    use zeroize::Zeroize;
+    bytes.zeroize();
+    key
 }
 
 /// Prefix marking a settings media field wrapped with the independent snapshot

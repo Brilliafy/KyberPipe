@@ -15,11 +15,15 @@ pub fn generate_shamir_recovery_shares(
     }
     let keyring_entry = keyring::Entry::new("kyberpipe", "master_identity_key")
         .map_err(|e| format!("Keyring access failed: {e}"))?;
-    let master_secret_hex = keyring_entry.get_password().map_err(|_| {
+    let mut master_secret_hex = keyring_entry.get_password().map_err(|_| {
         "No master identity key found in OS keychain. Generate a keypair first.".to_string()
     })?;
-    let master_secret = hex::decode(&master_secret_hex)
-        .map_err(|e| format!("Invalid master key hex in keyring: {e}"))?;
+    let master_secret = zeroize::Zeroizing::new(
+        hex::decode(&master_secret_hex)
+            .map_err(|e| format!("Invalid master key hex in keyring: {e}"))?,
+    );
+    use zeroize::Zeroize;
+    master_secret_hex.zeroize();
     let shares = core_crypto::crypto::split_secret_shamir_with_meta(&master_secret, k, n)
         .map_err(|e| e.to_string())?;
     // Self-check every generated share against the master secret before handing
@@ -29,10 +33,10 @@ pub fn generate_shamir_recovery_shares(
             return Err("Internal integrity check failed while generating shares".into());
         }
     }
-    Ok(shares
+    shares
         .into_iter()
-        .map(|s| serde_json::to_string(&s).unwrap_or_default())
-        .collect())
+        .map(|s| serde_json::to_string(&s).map_err(|e| e.to_string()))
+        .collect()
 }
 
 #[tauri::command]
@@ -63,7 +67,8 @@ pub fn reconstruct_key_from_shamir_shares(
         })
         .collect();
     let parsed = shares?;
-    let recovered_bytes =
-        core_crypto::crypto::reconstruct_shamir_with_meta(&parsed, k).map_err(|e| e.to_string())?;
-    Ok(hex::encode(&recovered_bytes))
+    let recovered_bytes = zeroize::Zeroizing::new(
+        core_crypto::crypto::reconstruct_shamir_with_meta(&parsed, k).map_err(|e| e.to_string())?,
+    );
+    Ok(hex::encode(&*recovered_bytes))
 }

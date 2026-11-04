@@ -94,14 +94,14 @@ impl DoubleRatchetState {
             Some(&self.root_key),
             &kem_res.combined_shared_secret.clone(),
         );
-        let mut new_root = [0u8; 32];
-        let mut new_send = [0u8; 32];
-        let mut new_recv = [0u8; 32];
-        hk.expand(b"kyberpipe-next-root-key", &mut new_root)
+        let mut new_root: zeroize::Zeroizing<[u8; 32]> = zeroize::Zeroizing::new([0u8; 32]);
+        let mut new_send: zeroize::Zeroizing<[u8; 32]> = zeroize::Zeroizing::new([0u8; 32]);
+        let mut new_recv: zeroize::Zeroizing<[u8; 32]> = zeroize::Zeroizing::new([0u8; 32]);
+        hk.expand(b"kyberpipe-next-root-key", &mut *new_root)
             .map_err(|e| KyberError::CryptoError(e.to_string()))?;
-        hk.expand(b"kyberpipe-next-send-chain-from-rekey", &mut new_send)
+        hk.expand(b"kyberpipe-next-send-chain-from-rekey", &mut *new_send)
             .map_err(|e| KyberError::CryptoError(e.to_string()))?;
-        hk.expand(b"kyberpipe-next-recv-chain-from-rekey", &mut new_recv)
+        hk.expand(b"kyberpipe-next-recv-chain-from-rekey", &mut *new_recv)
             .map_err(|e| KyberError::CryptoError(e.to_string()))?;
 
         // Store as an OUTGOING proposal — we are the initiator of this rekey,
@@ -121,9 +121,9 @@ impl DoubleRatchetState {
         // proposal slot.
         let new_x25519_pk = new_pair.x25519_pk;
         let new_mlkem_pk = new_pair.mlkem_pk.clone();
-        self.outgoing_proposal.root_key = Some(new_root);
-        self.outgoing_proposal.sending_chain_key = Some(new_send);
-        self.outgoing_proposal.receiving_chain_key = Some(new_recv);
+        self.outgoing_proposal.root_key = Some(*new_root);
+        self.outgoing_proposal.sending_chain_key = Some(*new_send);
+        self.outgoing_proposal.receiving_chain_key = Some(*new_recv);
         self.outgoing_proposal.hybrid_pair = Some(new_pair);
         self.outgoing_proposal.rekey_payload = Some((
             new_x25519_pk.to_vec(),
