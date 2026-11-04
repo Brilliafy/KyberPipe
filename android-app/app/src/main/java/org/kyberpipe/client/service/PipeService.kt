@@ -45,7 +45,7 @@ class PipeService : Service() {
                     "Kyberpipe:DozeHeartbeat"
                 )
                 wl.setReferenceCounted(false)
-                wl.acquire()
+                wl.acquire(15_000L)
                 this.wakeLock = wl
             }
         }

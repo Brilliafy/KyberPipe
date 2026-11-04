@@ -308,6 +308,13 @@ pub(crate) async fn handle_pairing(
     // to the tokio blocking pool exactly like `build_poll_response` does.
     let kem_outcome = {
         let pair = s.get_keypair();
+        if pair.is_none() {
+            s.add_log("[Pairing] Rejected: host keypair not initialized".to_string());
+            s.fail_pairing();
+            return r#"{"status":"error","reason":"Host keypair not initialized"}"#
+                .to_string()
+                .into_bytes();
+        }
         // AUDIT F14: `get_keypair()` returns a raw PqKeyPair clone whose
         // private halves would linger in freed heap when the clone drops.
         // The private-half clones extracted below are consumed by
@@ -323,14 +330,14 @@ pub(crate) async fn handle_pairing(
         tokio::task::spawn_blocking(move || {
             let (our_mlkem_pk, our_mlkem_sk, our_x25519_sk) = pair_for_blocking?;
             let shared_secret =
-                core_crypto::decapsulate_pq_secret(ciphertext, our_x25519_sk, our_mlkem_sk)
-                    .ok()?;
+                core_crypto::decapsulate_pq_secret(ciphertext, our_x25519_sk, our_mlkem_sk).ok()?;
             let ss_for_sas = shared_secret.clone();
             // Canonical domain-separation salt — same bytes both platforms
             // consume (audit finding #2). Never re-encode at a call site.
             let salt = core_crypto::crypto::SESSION_KEY_DERIVATION_SALT.to_vec();
             let sk = core_crypto::derive_session_key(shared_secret, salt).ok()?;
-            let sas = core_crypto::generate_sas_code(our_mlkem_pk, client_pk, ss_for_sas.clone()).ok();
+            let sas =
+                core_crypto::generate_sas_code(our_mlkem_pk, client_pk, ss_for_sas.clone()).ok();
             Some((
                 hex::encode(&sk),
                 hex::encode(&ss_for_sas),
@@ -371,7 +378,10 @@ pub(crate) async fn handle_pairing(
         // used ONLY as a cross-check and must equal the connection
         // hash; a mismatch is a protocol violation (the client is
         // not presenting the identity it claims).
-        if !cert_hash.is_empty() && !peer_cert_hash.is_empty() && !ct_eq_str(&cert_hash, &peer_cert_hash) {
+        if !cert_hash.is_empty()
+            && !peer_cert_hash.is_empty()
+            && !ct_eq_str(&cert_hash, &peer_cert_hash)
+        {
             s.add_log(
                 "[Pairing] Rejected: client-claimed cert hash does not match the TLS-presented certificate".to_string(),
             );
@@ -403,34 +413,38 @@ pub(crate) async fn handle_pairing(
         let consumed_nonce = s.consume_pairing_nonce();
         s.add_log(format!(
             "[Pairing] QR pairing nonce consumed (single-use) — {} slot locked to this attempt",
-            if consumed_nonce.is_empty() { "no nonce" } else { "nonce" }
-        ));
-                // Push the SAS to the webview so the UI can render the
-                // verification modal (audit finding #7 — the modal was
-                // previously dead code because nothing populated it).
-                super::emit_app_event(
-                    "pairing::sas-ready",
-                    serde_json::json!({
-                        "sas_code": s.get_sas_code(),
-                        "pending": true,
-                    }),
-                );
-
-                s.set_connection_status("PAIRING_PENDING_SAS".to_string());
-                s.set_connection_method("QUIC mTLS".to_string());
-                s.set_connection_color("yellow".to_string());
-                s.add_log("[Pairing] Received pairing handshake. SAS code available — waiting for OOB confirmation".to_string());
-                // The SAS-window timeout for THIS attempt was already
-                // spawned right after begin_pairing_attempt() above
-                // (audit KYP-2026-02 #12) — it fires only while the
-                // phase is still SasPending and the generation matches.
-                let resp = serde_json::json!({
-                    "status": "pairing_pending_sas",
-                });
-                return serde_json::to_string(&resp)
-                    .unwrap_or_default()
-                    .into_bytes();
+            if consumed_nonce.is_empty() {
+                "no nonce"
+            } else {
+                "nonce"
             }
+        ));
+        // Push the SAS to the webview so the UI can render the
+        // verification modal (audit finding #7 — the modal was
+        // previously dead code because nothing populated it).
+        super::emit_app_event(
+            "pairing::sas-ready",
+            serde_json::json!({
+                "sas_code": s.get_sas_code(),
+                "pending": true,
+            }),
+        );
+
+        s.set_connection_status("PAIRING_PENDING_SAS".to_string());
+        s.set_connection_method("QUIC mTLS".to_string());
+        s.set_connection_color("yellow".to_string());
+        s.add_log("[Pairing] Received pairing handshake. SAS code available — waiting for OOB confirmation".to_string());
+        // The SAS-window timeout for THIS attempt was already
+        // spawned right after begin_pairing_attempt() above
+        // (audit KYP-2026-02 #12) — it fires only while the
+        // phase is still SasPending and the generation matches.
+        let resp = serde_json::json!({
+            "status": "pairing_pending_sas",
+        });
+        return serde_json::to_string(&resp)
+            .unwrap_or_default()
+            .into_bytes();
+    }
 
     s.fail_pairing();
     s.add_log("[Pairing] Handshake failed: KEM decapsulation error".to_string());

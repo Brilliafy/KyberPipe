@@ -67,6 +67,12 @@ pub(crate) fn parse_stun_response(
     }
     // Validate STUN message length field (bytes 2-4) against actual payload
     let msg_length = u16::from_be_bytes([buf[2], buf[3]]) as usize;
+    if !msg_length.is_multiple_of(4) {
+        return Err(KyberError::NetworkError(format!(
+            "STUN message length ({}) is not a multiple of 4 (RFC 5389 §6)",
+            msg_length
+        )));
+    }
     if msg_length + 20 > len {
         return Err(KyberError::NetworkError(format!(
             "STUN message length field ({}) exceeds actual payload ({})",
@@ -89,12 +95,13 @@ pub(crate) fn parse_stun_response(
         ));
     }
 
+    let effective_len = msg_length + 20;
     let mut pos = 20;
     let mut mapped_addr: Option<SocketAddr> = None;
     let mut fingerprint_ok: Option<bool> = None;
 
-    while pos < len {
-        if pos + 4 > len {
+    while pos < effective_len {
+        if pos + 4 > effective_len {
             break;
         }
         let attr_start = pos;
@@ -104,7 +111,7 @@ pub(crate) fn parse_stun_response(
 
         // Validate attr_len before accessing attr_value — attacker-controlled
         // length values could cause out-of-bounds reads.
-        if attr_len > 512 || pos + attr_len > len {
+        if attr_len > 512 || pos + attr_len > effective_len {
             break;
         }
         let attr_value = &buf[pos..pos + attr_len];
@@ -182,8 +189,9 @@ pub(crate) fn parse_stun_response(
                     // XOR'd with the 32-bit value 0x5354554e... So, the 32-bit CRC covers the STUN
                     // message up to, but not including, the FINGERPRINT attribute header."
                     let computed_crc32 = crc32fast::hash(&buf[..attr_start]) ^ 0x5354554e;
-                    fingerprint_ok = Some(computed_crc32 == claimed_crc32);
-                    if !fingerprint_ok.unwrap() {
+                    let is_valid = computed_crc32 == claimed_crc32;
+                    fingerprint_ok = Some(is_valid);
+                    if !is_valid {
                         tracing::warn!("STUN FINGERPRINT validation failed");
                     }
                 }
@@ -280,8 +288,12 @@ mod tests {
         let expected_port = 54321;
         let msg = create_test_stun_message(&tx_id, expected_ip, expected_port, true);
 
-        let parsed = parse_stun_response(&msg, &tx_id).expect("valid stun response with fingerprint");
-        assert_eq!(parsed, SocketAddr::new(IpAddr::V4(expected_ip), expected_port));
+        let parsed =
+            parse_stun_response(&msg, &tx_id).expect("valid stun response with fingerprint");
+        assert_eq!(
+            parsed,
+            SocketAddr::new(IpAddr::V4(expected_ip), expected_port)
+        );
     }
 
     #[test]
@@ -291,8 +303,12 @@ mod tests {
         let expected_port = 12345;
         let msg = create_test_stun_message(&tx_id, expected_ip, expected_port, false);
 
-        let parsed = parse_stun_response(&msg, &tx_id).expect("valid stun response without fingerprint");
-        assert_eq!(parsed, SocketAddr::new(IpAddr::V4(expected_ip), expected_port));
+        let parsed =
+            parse_stun_response(&msg, &tx_id).expect("valid stun response without fingerprint");
+        assert_eq!(
+            parsed,
+            SocketAddr::new(IpAddr::V4(expected_ip), expected_port)
+        );
     }
 
     #[test]
@@ -323,7 +339,9 @@ mod tests {
     fn test_parse_stun_response_ipv6_xor_mapped() {
         use std::net::Ipv6Addr;
         let tx_id = [0x55u8; 12];
-        let expected_ip = Ipv6Addr::new(0x2001, 0x0db8, 0x85a3, 0x0000, 0x0000, 0x8a2e, 0x0370, 0x7334);
+        let expected_ip = Ipv6Addr::new(
+            0x2001, 0x0db8, 0x85a3, 0x0000, 0x0000, 0x8a2e, 0x0370, 0x7334,
+        );
         let expected_port = 45678;
 
         let mut msg = Vec::new();
@@ -344,16 +362,15 @@ mod tests {
         let raw_ip = expected_ip.octets();
         let mut xip = [0u8; 16];
         for i in 0..16 {
-            let xor_key = if i < 4 {
-                cookie_bytes[i]
-            } else {
-                tx_id[i - 4]
-            };
+            let xor_key = if i < 4 { cookie_bytes[i] } else { tx_id[i - 4] };
             xip[i] = raw_ip[i] ^ xor_key;
         }
         msg.extend_from_slice(&xip);
 
         let parsed = parse_stun_response(&msg, &tx_id).expect("valid IPv6 STUN response");
-        assert_eq!(parsed, SocketAddr::new(IpAddr::V6(expected_ip), expected_port));
+        assert_eq!(
+            parsed,
+            SocketAddr::new(IpAddr::V6(expected_ip), expected_port)
+        );
     }
 }

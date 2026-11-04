@@ -596,8 +596,7 @@ mod tests {
         // Unparseable timestamp is rejected.
         let bad_ts = format!(
             "aabb:192.168.1.50:invalid_timestamp:deadbeef:{}:{}",
-            "00",
-            "00"
+            "00", "00"
         );
         assert!(
             parse_beacon_payload(&bad_ts, &src, None).is_none(),

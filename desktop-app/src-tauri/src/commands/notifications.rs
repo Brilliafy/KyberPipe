@@ -95,7 +95,7 @@ pub fn send_outbound_sms(
         body,
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .unwrap()
+            .unwrap_or_default()
             .as_millis() as u64,
     )
     .map_err(|e| e.to_string())
@@ -117,7 +117,7 @@ pub fn trigger_notification_action(
         action_title,
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .unwrap()
+            .unwrap_or_default()
             .as_millis() as u64,
     )
     .map_err(|e| e.to_string())
@@ -135,7 +135,7 @@ pub fn send_hardware_command(
         payload_json,
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .unwrap()
+            .unwrap_or_default()
             .as_millis() as u64,
     )
     .map_err(|e| e.to_string())

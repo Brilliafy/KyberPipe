@@ -11,13 +11,30 @@ fn is_private_or_restricted(ip: std::net::IpAddr) -> bool {
                 || v4.is_link_local()
                 || v4.is_unspecified()
                 || v4.is_multicast()
+                || v4.is_broadcast()
+                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xC0) == 64) // CGNAT 100.64.0.0/10
+                || (v4.octets()[0] & 0xF0 == 240) // Reserved/Class E 240.0.0.0/4
         }
         std::net::IpAddr::V6(v6) => {
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || v6.is_unique_local()
+            if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
+                return true;
+            }
+            if let Some(v4_mapped) = v6.to_ipv4_mapped() {
+                return is_private_or_restricted(std::net::IpAddr::V4(v4_mapped));
+            }
+            if v6.segments()[..6] == [0, 0, 0, 0, 0, 0] {
+                let v4 = std::net::Ipv4Addr::new(
+                    (v6.segments()[6] >> 8) as u8,
+                    (v6.segments()[6] & 0xFF) as u8,
+                    (v6.segments()[7] >> 8) as u8,
+                    (v6.segments()[7] & 0xFF) as u8,
+                );
+                return is_private_or_restricted(std::net::IpAddr::V4(v4));
+            }
+            v6.is_unique_local()
                 || v6.is_unicast_link_local()
+                || (v6.segments()[0] == 0x2001 && v6.segments()[1] == 0x0DB8) // documentation
+                || (v6.segments()[0] == 0x0100 && v6.segments()[1] == 0) // discard-only
         }
     }
 }
@@ -26,9 +43,40 @@ fn is_private_or_restricted(ip: std::net::IpAddr) -> bool {
 /// checked — a name that points at 127.0.0.1 (or a rebinding name) is caught
 /// instead of slipping past a literal-IP-only check.
 pub(crate) fn validate_stun_host(host: &str) -> Result<(), KyberError> {
-    // Extract host part (strip port)
-    let hostname = host.split(':').next().unwrap_or(host);
-    // If it's a raw IP, check for private ranges
+    if let Ok(sa) = host.parse::<std::net::SocketAddr>() {
+        if is_private_or_restricted(sa.ip()) {
+            return Err(KyberError::NetworkError(format!(
+                "STUN host {host} is a private/reserved IP — rejected to prevent SSRF"
+            )));
+        }
+        return Ok(());
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        if is_private_or_restricted(ip) {
+            return Err(KyberError::NetworkError(format!(
+                "STUN host {host} is a private/reserved IP — rejected to prevent SSRF"
+            )));
+        }
+        return Ok(());
+    }
+
+    let host_trimmed = host.trim();
+    let hostname = if host_trimmed.starts_with('[') {
+        if let Some(end) = host_trimmed.find(']') {
+            &host_trimmed[1..end]
+        } else {
+            host_trimmed
+        }
+    } else if let Some((h, p)) = host_trimmed.rsplit_once(':') {
+        if p.chars().all(|c| c.is_ascii_digit()) && !h.contains(':') {
+            h
+        } else {
+            host_trimmed
+        }
+    } else {
+        host_trimmed
+    };
+
     if let Ok(ip) = hostname.parse::<std::net::IpAddr>() {
         if is_private_or_restricted(ip) {
             return Err(KyberError::NetworkError(format!(
@@ -37,6 +85,7 @@ pub(crate) fn validate_stun_host(host: &str) -> Result<(), KyberError> {
         }
         return Ok(());
     }
+
     // Hostname: resolve once and validate the full resolved set.
     let resolved =
         std::net::ToSocketAddrs::to_socket_addrs(&format!("{hostname}:19302")).map_err(|e| {
@@ -272,6 +321,13 @@ mod tests {
             "172.16.0.1:19302",
             "169.254.1.1:19302",
             "0.0.0.0:19302",
+            "[::1]:19302",
+            "::1",
+            "[::ffff:127.0.0.1]:19302",
+            "::ffff:127.0.0.1",
+            "[::ffff:10.0.0.1]:19302",
+            "[fe80::1]:19302",
+            "[ff02::1]:19302",
         ] {
             assert!(validate_stun_host(bad).is_err(), "{bad} should be rejected");
         }

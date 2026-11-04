@@ -77,9 +77,7 @@ mod tests {
         // Wrong session key must fail
         let wrong_key = b"11234567890123456789012345678901";
         assert!(!PathMigrationManager::verify_path_response(
-            wrong_key,
-            &chal,
-            &resp
+            wrong_key, &chal, &resp
         ));
 
         // Tampered challenge must fail

@@ -18,9 +18,9 @@ pub fn generate_sas_code(
     client_pk_bytes: &[u8],
     shared_secret: &[u8],
 ) -> Result<String, KyberError> {
-    let mut hkdf_input = Zeroizing::new(
-        Vec::with_capacity(host_pk_bytes.len() + client_pk_bytes.len() + shared_secret.len()),
-    );
+    let mut hkdf_input = Zeroizing::new(Vec::with_capacity(
+        host_pk_bytes.len() + client_pk_bytes.len() + shared_secret.len(),
+    ));
     hkdf_input.extend_from_slice(host_pk_bytes);
     hkdf_input.extend_from_slice(client_pk_bytes);
     hkdf_input.extend_from_slice(shared_secret);

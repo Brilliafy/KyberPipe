@@ -16,9 +16,11 @@ mod wire_format_tests;
 pub(crate) use clipboard::handle_clipboard;
 pub(crate) use media::handle_media;
 pub(crate) use pairing::{handle_pairing, DESKTOP_SESSION_KEY_HANDLE};
-pub(crate) use poll::handle_poll;
 #[cfg(test)]
 pub(crate) use poll::FORCE_EMPTY_CLIPBOARD;
+pub(crate) use poll::{
+    clear_all_last_persisted_state, clear_last_persisted_state_for_peer, handle_poll,
+};
 pub(crate) use sms::handle_sms;
 pub(crate) use unpair::handle_unpair;
 

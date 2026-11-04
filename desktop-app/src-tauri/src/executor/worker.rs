@@ -147,11 +147,14 @@ static BOA_WORKER_POOL: LazyLock<Mutex<std::collections::VecDeque<BoaWorker>>> =
     LazyLock::new(|| Mutex::new(std::collections::VecDeque::new()));
 
 fn checkout_worker() -> Option<BoaWorker> {
-    BOA_WORKER_POOL.lock().unwrap().pop_front()
+    BOA_WORKER_POOL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pop_front()
 }
 
 fn checkin_worker(worker: BoaWorker) {
-    let mut pool = BOA_WORKER_POOL.lock().unwrap();
+    let mut pool = BOA_WORKER_POOL.lock().unwrap_or_else(|e| e.into_inner());
     // Bound the pool: never cache more than MAX_POOL_SIZE idle workers.
     if pool.len() >= MAX_POOL_SIZE {
         drop(pool);

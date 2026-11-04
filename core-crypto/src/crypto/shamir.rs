@@ -61,8 +61,7 @@ fn mac_input(share: &ShamirShare) -> Vec<u8> {
 /// verification key.
 pub(crate) fn compute_share_mac(verify_key: &[u8; 32], share: &ShamirShare) -> [u8; 32] {
     let mac_key = derive_share_mac_key(verify_key);
-    let mut mac = HmacSha256::new_from_slice(&*mac_key)
-        .expect("HMAC key is 32 bytes");
+    let mut mac = HmacSha256::new_from_slice(&*mac_key).expect("HMAC key is 32 bytes");
     mac.update(&mac_input(share));
     mac.finalize().into_bytes().into()
 }
@@ -414,6 +413,12 @@ pub fn reconstruct_shamir_with_meta(
     let secret_hash = subset[0].secret_hash;
     let verify_key = subset[0].verify_key;
     let threshold = subset[0].threshold;
+    if threshold as usize != k {
+        return Err(KyberError::CryptoError(format!(
+            "Threshold parameter mismatch: shares require threshold {}, but {} shares provided",
+            threshold, k
+        )));
+    }
     for share in subset {
         if share.secret_hash != secret_hash || share.verify_key != verify_key {
             return Err(KyberError::CryptoError(

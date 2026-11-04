@@ -26,7 +26,12 @@ class SmsApprovalReceiver : BroadcastReceiver() {
                     return
                 }
                 try {
-                    val smsManager = SmsManager.getDefault()
+                    val smsManager = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+                        context.getSystemService(SmsManager::class.java)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        SmsManager.getDefault()
+                    }
                     smsManager.sendTextMessage(recipient, null, body, null, null)
                     Log.i("KyberpipeSms", "Approved SMS sent to $recipient")
                 } catch (e: Exception) {

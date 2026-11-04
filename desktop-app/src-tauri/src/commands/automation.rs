@@ -10,40 +10,21 @@ use tauri::State;
 fn is_private_or_restricted(addr: &std::net::IpAddr) -> bool {
     match addr {
         std::net::IpAddr::V4(v4) => {
-            let octets = v4.octets();
-            // 10.0.0.0/8
-            if octets[0] == 10 {
-                return true;
-            }
-            // 172.16.0.0/12
-            if octets[0] == 172 && (octets[1] & 0xF0) == 16 {
-                return true;
-            }
-            // 192.168.0.0/16
-            if octets[0] == 192 && octets[1] == 168 {
-                return true;
-            }
-            // 127.0.0.0/8 (loopback)
-            if octets[0] == 127 {
-                return true;
-            }
-            // 169.254.0.0/16 (link-local / metadata)
-            if octets[0] == 169 && octets[1] == 254 {
-                return true;
-            }
-            // 100.64.0.0/10 (CGNAT)
-            if octets[0] == 100 && (octets[1] & 0xC0) == 64 {
-                return true;
-            }
-            // 0.0.0.0/8
-            if octets[0] == 0 {
-                return true;
-            }
-            false
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xC0) == 64) // CGNAT 100.64.0.0/10
+                || (v4.octets()[0] & 0xF0 == 240) // Reserved/Class E 240.0.0.0/4
         }
         std::net::IpAddr::V6(v6) => {
-            // ::1 (loopback) or :: (unspecified)
-            if *v6 == std::net::Ipv6Addr::LOCALHOST || *v6 == std::net::Ipv6Addr::UNSPECIFIED {
+            // ::1 (loopback), :: (unspecified), or ff00::/8 (multicast)
+            if *v6 == std::net::Ipv6Addr::LOCALHOST
+                || *v6 == std::net::Ipv6Addr::UNSPECIFIED
+                || v6.is_multicast()
+            {
                 return true;
             }
             // Extract and validate IPv4-mapped IPv6 addresses (::ffff:a.b.c.d)

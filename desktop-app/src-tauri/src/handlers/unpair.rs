@@ -50,10 +50,17 @@ pub(crate) async fn handle_unpair(s: Arc<AppState>, peer_cert_hash: String, peer
     if !peer_id.is_empty() {
         core_crypto::ratchet_remove_session(peer_id.clone());
         crate::ratchet_store::remove_ratchet_session_for_peer(&peer_id);
+        super::clear_last_persisted_state_for_peer(&peer_id);
+        core_crypto::quic_bridge::close_peer(&peer_id);
+    }
+    if !peer_cert_hash.is_empty() {
+        core_crypto::quic_bridge::close_peer(&peer_cert_hash);
     }
     s.remove_peer_cert_mapping(&peer_cert_hash);
 
     if is_primary {
+        super::clear_all_last_persisted_state();
+        core_crypto::quic_bridge::close_connection();
         // ── PRIMARY peer: full global teardown ─────────────────────────────
         // Audit KYP-2026-02 #15: unpair must ALSO clear the pairing keypair
         // REGISTRY (not just the in-memory AppState copy) and destroy every

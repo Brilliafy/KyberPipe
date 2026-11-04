@@ -18,6 +18,7 @@ class SmsReceiver : BroadcastReceiver() {
         val ctx = context ?: return
 
         val bundle = intent.extras ?: return
+        @Suppress("DEPRECATION")
         val pdus = bundle.get("pdus") as? Array<*> ?: return
         val format = bundle.getString("format")
 

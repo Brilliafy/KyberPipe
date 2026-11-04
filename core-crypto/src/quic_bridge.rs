@@ -373,7 +373,7 @@ pub fn get_or_reconnect_for(peer_key: &str) -> Result<Connection, KyberError> {
         while guard.state == ReconnectState::Reconnecting {
             let (g, timed_out) = cvar
                 .wait_timeout(guard, std::time::Duration::from_secs(5))
-                .unwrap();
+                .unwrap_or_else(|e| e.into_inner());
             guard = g;
             if timed_out.timed_out() {
                 return Err(KyberError::NetworkError(

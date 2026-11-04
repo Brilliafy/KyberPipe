@@ -134,7 +134,7 @@ impl DoubleRatchetState {
                             )?;
                             self.recv.key = next_ck;
                             self.recv.message_count = seq + 1;
-                            let store = self.skip_message_keys.as_mut().unwrap();
+                            let store = self.skip_message_keys.get_or_insert_with(HashMap::new);
                             for (k, v) in new_skip {
                                 store.insert(k, v);
                             }
@@ -489,7 +489,7 @@ impl DoubleRatchetState {
                             )?;
                             self.recv.key = next_ck;
                             self.recv.message_count = seq + 1;
-                            let store = self.skip_message_keys.as_mut().unwrap();
+                            let store = self.skip_message_keys.get_or_insert_with(HashMap::new);
                             for (k, v) in new_skip {
                                 store.insert(k, v);
                             }

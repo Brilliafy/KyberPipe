@@ -261,6 +261,23 @@ fn ratchet_dirty_since_last_persist(peer: &str) -> bool {
     dirty
 }
 
+/// Invalidate last-persisted state cache for a specific peer on unpair.
+pub(crate) fn clear_last_persisted_state_for_peer(peer: &str) {
+    if let Ok(mut guard) = LAST_PERSISTED_STATE.lock() {
+        guard.remove(peer);
+    }
+}
+
+/// Clear all last-persisted state and clipboard read caches on global unpair.
+pub(crate) fn clear_all_last_persisted_state() {
+    if let Ok(mut guard) = LAST_PERSISTED_STATE.lock() {
+        guard.clear();
+    }
+    if let Ok(mut cache) = CLIPBOARD_CACHE.lock() {
+        *cache = None;
+    }
+}
+
 /// Split of `handle_poll`: consume the peer's poll-REQUEST ratchet fields
 /// (Synchronize + RekeyAck), encrypt the clipboard, persist, and produce the
 /// response's ratchet-encrypted payloads (clip, ack, sync).

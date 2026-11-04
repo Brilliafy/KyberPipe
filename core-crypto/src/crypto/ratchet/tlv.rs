@@ -92,9 +92,9 @@ impl RatchetEncryptedMessage {
     pub fn from_binary(data: &[u8]) -> Result<Self, KyberError> {
         let mut cursor = 0usize;
         let mut take = |n: usize, what: &str| -> Result<&[u8], KyberError> {
-            let end = cursor
-                .checked_add(n)
-                .ok_or_else(|| KyberError::SerializationError(format!("Integer overflow at {what}")))?;
+            let end = cursor.checked_add(n).ok_or_else(|| {
+                KyberError::SerializationError(format!("Integer overflow at {what}"))
+            })?;
             if end > data.len() {
                 return Err(KyberError::SerializationError(format!(
                     "Ratchet TLV truncated at {what}"
@@ -112,7 +112,8 @@ impl RatchetEncryptedMessage {
         }
         let has_rekey = take(1, "has_rekey")?[0] != 0;
         let mut read_bytes = |what: &str, max_len: usize| -> Result<Vec<u8>, KyberError> {
-            let len = u32::from_be_bytes(take(4, what)?.try_into().unwrap()) as usize;
+            let raw_len = take(4, what)?;
+            let len = u32::from_be_bytes([raw_len[0], raw_len[1], raw_len[2], raw_len[3]]) as usize;
             if len > max_len {
                 return Err(KyberError::SerializationError(format!(
                     "Ratchet TLV field '{what}' exceeds maximum size: {len} > {max_len}"

@@ -33,11 +33,7 @@ pub fn open_external_url(url: String, token: String) -> Result<(), String> {
         return Err("URL must be non-empty and bounded in length".to_string());
     }
     // RFC 3986 §3.1: Scheme is terminated by the first colon ':'
-    let scheme = url
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let scheme = url.split(':').next().unwrap_or("").to_ascii_lowercase();
     let allowed = match scheme.as_str() {
         "https" => validate_https_url(&url),
         "mailto" => validate_mailto_url(&url),
@@ -171,7 +167,9 @@ mod tests {
         assert!(!validate_https_url("data:text/plain;base64,AAAA"));
 
         assert!(validate_mailto_url("mailto:user@example.com"));
-        assert!(validate_mailto_url("mailto:user@sub.example.com?subject=Hello"));
+        assert!(validate_mailto_url(
+            "mailto:user@sub.example.com?subject=Hello"
+        ));
         assert!(!validate_mailto_url("mailto:user@"));
         assert!(!validate_mailto_url("mailto:@example.com"));
         assert!(!validate_mailto_url("mailto:notanemail"));
@@ -223,10 +221,15 @@ mod tests {
             "0".repeat(64),
             "x".repeat(70000)
         );
-        let mut encoder =
-            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
         std::io::Write::write_all(&mut encoder, large_json.as_bytes()).unwrap();
-        let bomb = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, encoder.finish().unwrap());
-        assert!(!validate_pairing_payload(&bomb), "decompression bomb rejected");
+        let bomb = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            encoder.finish().unwrap(),
+        );
+        assert!(
+            !validate_pairing_payload(&bomb),
+            "decompression bomb rejected"
+        );
     }
 }
