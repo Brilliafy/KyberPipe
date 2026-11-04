@@ -294,20 +294,30 @@ fn parse_beacon_payload(
     let nonce_hex = parts[3];
     let signing_pk_hex = parts[4];
     let sig_hex = parts[5];
-    // Timestamp replay protection (beacon max age: 60s).
-    if let Ok(ts) = ts_str.parse::<u64>() {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        if now.saturating_sub(ts) > 60 {
+    // Timestamp replay protection (beacon max age: 60s window with bidirectional clock skew tolerance).
+    let ts = match ts_str.parse::<u64>() {
+        Ok(t) => t,
+        Err(_) => {
             warn!(
-                "Stale beacon from {} ({}s old) — discarding",
-                source_ip,
-                now.saturating_sub(ts)
+                "Unparseable beacon timestamp '{}' from {} — discarding",
+                ts_str, source_ip
             );
             return None;
         }
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    if ts.abs_diff(now) > 60 {
+        warn!(
+            "Beacon timestamp out of tolerance from {} (drift {}s, ts={}, now={}) — discarding",
+            source_ip,
+            ts.abs_diff(now),
+            ts,
+            now
+        );
+        return None;
     }
     // Anti-spoofing: declared IP must equal the source socket address
     // (mirrors the Android MdnsBeaconListener check).
@@ -571,6 +581,27 @@ mod tests {
         assert!(
             parse_beacon_payload(&stale, &src, None).is_none(),
             "stale beacon must be rejected"
+        );
+        // Future timestamp (> 60 s ahead) is rejected.
+        let future = format!(
+            "aabb:192.168.1.50:{}:deadbeef:{}:{}",
+            now_secs() + 120,
+            "00",
+            "00"
+        );
+        assert!(
+            parse_beacon_payload(&future, &src, None).is_none(),
+            "future beacon must be rejected"
+        );
+        // Unparseable timestamp is rejected.
+        let bad_ts = format!(
+            "aabb:192.168.1.50:invalid_timestamp:deadbeef:{}:{}",
+            "00",
+            "00"
+        );
+        assert!(
+            parse_beacon_payload(&bad_ts, &src, None).is_none(),
+            "unparseable timestamp must be rejected"
         );
         // Legacy unsigned `pk:ip` is now REJECTED (signed format required).
         assert!(

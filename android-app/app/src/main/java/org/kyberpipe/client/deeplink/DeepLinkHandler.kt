@@ -65,6 +65,8 @@ object DeepLinkHandler {
         return Result(valid = true, data = dataParam, fromLink = true, warning = warning)
     }
 
+    private const val MAX_DECOMPRESSED_BYTES = 64 * 1024
+
     /**
      * Decode the base64(zlib) pairing payload and validate that it carries the
      * app/server-issued pairing token and the QR-bound cert pin. Returns a
@@ -73,7 +75,20 @@ object DeepLinkHandler {
     private fun validatePayload(data: String): String? {
         return try {
             val decoded = Base64.decode(data, Base64.DEFAULT)
-            val jsonStr = InflaterInputStream(ByteArrayInputStream(decoded)).bufferedReader().readText()
+            val inflaterStream = InflaterInputStream(ByteArrayInputStream(decoded))
+            val buffer = ByteArray(4096)
+            var totalRead = 0
+            val outputStream = java.io.ByteArrayOutputStream()
+            while (true) {
+                val read = inflaterStream.read(buffer, 0, buffer.size)
+                if (read == -1) break
+                totalRead += read
+                if (totalRead > MAX_DECOMPRESSED_BYTES) {
+                    return "The pairing link payload exceeds the maximum allowed size."
+                }
+                outputStream.write(buffer, 0, read)
+            }
+            val jsonStr = outputStream.toString(Charsets.UTF_8.name())
             val json = JSONObject(jsonStr)
             val nonce = json.optString("pairing_nonce_hex", "")
             val certHash = json.optString("server_cert_hash", "")
@@ -84,7 +99,7 @@ object DeepLinkHandler {
                     "The pairing link carries no server certificate pin — the connection cannot be verified."
                 else -> null
             }
-        } catch (e: Exception) {
+        } catch (t: Throwable) {
             "The pairing link payload could not be decoded."
         }
     }

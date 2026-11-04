@@ -6,17 +6,6 @@ use core_crypto::PqKeyPair;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
-/// Zeroizes the heap buffer of a String by overwriting each byte with zero.
-fn zeroize_string_heap(s: &mut String) {
-    let cap = s.capacity();
-    if cap > s.len() {
-        s.reserve(cap - s.len());
-    }
-    let bytes = unsafe { s.as_bytes_mut() };
-    bytes.zeroize();
-    s.clear();
-}
-
 /// A String wrapper that properly zeroizes the heap-allocated buffer on drop.
 #[derive(Default)]
 pub struct SecureString(String);
@@ -33,7 +22,7 @@ impl SecureString {
 
 impl Drop for SecureString {
     fn drop(&mut self) {
-        zeroize_string_heap(&mut self.0);
+        self.0.zeroize();
     }
 }
 

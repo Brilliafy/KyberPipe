@@ -169,6 +169,13 @@ impl DoubleRatchetState {
             .as_mut()
             .ok_or_else(|| KyberError::CryptoError("Skip key store already consumed".into()))?;
 
+        if seq < self.recv.message_count {
+            return Err(KyberError::CryptoError(format!(
+                "Sequence number {} already consumed (current chain counter is {})",
+                seq, self.recv.message_count
+            )));
+        }
+
         if seq > self.recv.message_count {
             let diff = (seq - self.recv.message_count) as usize;
             if diff > self.max_skip {

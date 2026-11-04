@@ -34,8 +34,7 @@ pub(crate) static IS_SESSION_KEY_AUTHENTICATED: std::sync::atomic::AtomicBool =
 /// (`encrypted.nonce_hex` / `encrypted.ciphertext_hex`) is a protocol violation
 /// and is NOT accepted anywhere.
 pub(crate) fn decrypt_json_payload(body: &[u8], peer_id: &str) -> Option<String> {
-    let body_str = String::from_utf8_lossy(body);
-    let json = serde_json::from_str::<serde_json::Value>(&body_str).ok()?;
+    let json: serde_json::Value = serde_json::from_slice(body).ok()?;
 
     if !peer_id.is_empty() {
         if let Some(enc) = json.get("encrypted_ratchet") {

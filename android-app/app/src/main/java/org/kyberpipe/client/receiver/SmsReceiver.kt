@@ -108,13 +108,18 @@ class SmsReceiver : BroadcastReceiver() {
                     NotificationChannel(channelId, "SMS Approval", NotificationManager.IMPORTANCE_HIGH)
                 )
             }
+            val notifId = (recipient.hashCode() * 31) xor body.hashCode() xor System.currentTimeMillis().toInt()
+            val approveRequestCode = (notifId shl 1)
+            val denyRequestCode = (notifId shl 1) or 1
             val approveIntent = Intent(context, SmsApprovalReceiver::class.java).apply {
                 action = "APPROVE_SMS"
                 putExtra("recipient", recipient)
                 putExtra("body", body)
+                putExtra("notif_id", notifId)
             }
             val denyIntent = Intent(context, SmsApprovalReceiver::class.java).apply {
                 action = "DENY_SMS"
+                putExtra("notif_id", notifId)
             }
             // The approval prompt MUST show the exact number and the message
             // body before the user approves (audit finding #14): the title
@@ -125,14 +130,25 @@ class SmsReceiver : BroadcastReceiver() {
                 .setContentTitle("Send SMS to $recipient?")
                 .setContentText(body.take(100))
                 .setSmallIcon(android.R.drawable.ic_dialog_info)
+                .setAutoCancel(true)
                 .addAction(Notification.Action.Builder(
-                    null, "Approve", PendingIntent.getBroadcast(context, 0, approveIntent, PendingIntent.FLAG_IMMUTABLE)
+                    null, "Approve", PendingIntent.getBroadcast(
+                        context,
+                        approveRequestCode,
+                        approveIntent,
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                    )
                 ).build())
                 .addAction(Notification.Action.Builder(
-                    null, "Deny", PendingIntent.getBroadcast(context, 1, denyIntent, PendingIntent.FLAG_IMMUTABLE)
+                    null, "Deny", PendingIntent.getBroadcast(
+                        context,
+                        denyRequestCode,
+                        denyIntent,
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                    )
                 ).build())
                 .build()
-            notificationManager.notify(recipient.hashCode(), notification)
+            notificationManager.notify(notifId, notification)
         }
     }
 }

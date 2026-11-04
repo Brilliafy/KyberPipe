@@ -1,6 +1,7 @@
 use crate::error::KyberError;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{LazyLock, Mutex};
+use zeroize::Zeroizing;
 
 pub(crate) struct SessionKey {
     key: [u8; 32],
@@ -93,10 +94,11 @@ pub fn session_key_create(key_bytes: Vec<u8>) -> Result<u64, KyberError> {
             got: key_bytes.len() as u64,
         });
     }
-    let mut arr = [0u8; 32];
+    let key_bytes = Zeroizing::new(key_bytes);
+    let mut arr = Zeroizing::new([0u8; 32]);
     arr.copy_from_slice(&key_bytes);
 
-    let mut key = std::sync::Arc::new(SessionKey { key: arr });
+    let mut key = std::sync::Arc::new(SessionKey { key: *arr });
     let fp = key_fingerprint(&key.key);
 
     let mut reg = SESSION_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());

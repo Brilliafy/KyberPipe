@@ -234,6 +234,7 @@ impl AppState {
         self.pairing.set_paired_client_cert_hash(hash);
     }
 
+    #[allow(dead_code)]
     pub fn get_paired_peer_ip(&self) -> String {
         self.pairing.get_paired_peer_ip()
     }

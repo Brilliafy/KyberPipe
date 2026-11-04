@@ -1,6 +1,7 @@
 use crate::error::KyberError;
 use hkdf::Hkdf;
 use sha2::Sha256;
+use zeroize::Zeroizing;
 
 /// Generate a 12-character alphanumeric Short Authentication String (SAS) for
 /// out-of-band verification.
@@ -17,16 +18,17 @@ pub fn generate_sas_code(
     client_pk_bytes: &[u8],
     shared_secret: &[u8],
 ) -> Result<String, KyberError> {
-    let mut hkdf_input =
-        Vec::with_capacity(host_pk_bytes.len() + client_pk_bytes.len() + shared_secret.len());
+    let mut hkdf_input = Zeroizing::new(
+        Vec::with_capacity(host_pk_bytes.len() + client_pk_bytes.len() + shared_secret.len()),
+    );
     hkdf_input.extend_from_slice(host_pk_bytes);
     hkdf_input.extend_from_slice(client_pk_bytes);
     hkdf_input.extend_from_slice(shared_secret);
 
     let hk = Hkdf::<Sha256>::new(Some(b"kyberpipe-sas-v2-salt"), &hkdf_input);
     // Derive 8 bytes from HKDF — enough for 12 base32 characters (5 bits each = 60 bits)
-    let mut okm = [0u8; 8];
-    hk.expand(b"kyberpipe-sas-code-v2", &mut okm)
+    let mut okm = Zeroizing::new([0u8; 8]);
+    hk.expand(b"kyberpipe-sas-code-v2", &mut *okm)
         .map_err(|e| KyberError::CryptoError(e.to_string()))?;
 
     let charset = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // 32 chars (no I, O, 0, 1)

@@ -3,31 +3,19 @@ use crate::state::SecureString;
 use std::sync::Arc;
 
 /// Verify the connecting peer is an authenticated paired peer (AUDIT F13).
-/// The TLS-observed client certificate hash is the strong signal. The legacy
-/// check compared ONLY against the single `get_paired_client_cert_hash()`
-/// slot, so a SECOND paired device's unpair stream was silently rejected even
-/// though the stream admission layer (`is_authorized_peer_cert`) admitted it.
-/// The pairing peer IP remains the fallback for clients that did not present a
-/// cert.
-fn peer_is_authorized(s: &AppState, peer_cert_hash: &str, peer_ip: &str) -> bool {
-    // AUDIT F13: the cert may be the legacy global pairing identity OR an
-    // entry in the per-peer cert→ratchet-id map (a second paired device).
-    if s.is_authorized_peer_cert(peer_cert_hash) {
-        return true;
+/// Strictly require cryptographic client certificate hash verification (mTLS).
+/// Insecure IP-only fallback is eliminated for destructive unpair operations (CWE-287).
+fn peer_is_authorized(s: &AppState, peer_cert_hash: &str) -> bool {
+    if peer_cert_hash.is_empty() {
+        return false;
     }
-    // Fallback: bind to the IP that performed the pairing.
-    let paired_ip = s.get_paired_peer_ip();
-    if !paired_ip.is_empty() {
-        return peer_ip == paired_ip;
-    }
-    // No identity recorded for this pairing — refuse destructive operations.
-    false
+    s.is_authorized_peer_cert(peer_cert_hash)
 }
 
 pub(crate) async fn handle_unpair(s: Arc<AppState>, peer_cert_hash: String, peer_ip: String) {
     // Unpair is a destructive operation — it must only be accepted from an
     // authenticated paired peer, never from an arbitrary LAN connection.
-    if !peer_is_authorized(&s, &peer_cert_hash, &peer_ip) {
+    if !peer_is_authorized(&s, &peer_cert_hash) {
         s.add_log(format!(
             "[Pairing] Unpair rejected: unauthenticated peer (cert={}, ip={})",
             if peer_cert_hash.is_empty() {

@@ -166,6 +166,7 @@ impl PairingService {
     pub fn set_paired_client_cert_hash(&self, hash: String) {
         lock_state(&self.inner).paired_client_cert_hash = hash;
     }
+    #[allow(dead_code)]
     pub fn get_paired_peer_ip(&self) -> String {
         lock_state(&self.inner).paired_peer_ip.clone()
     }

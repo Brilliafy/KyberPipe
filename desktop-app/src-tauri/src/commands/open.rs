@@ -32,7 +32,12 @@ pub fn open_external_url(url: String, token: String) -> Result<(), String> {
     if url.is_empty() || url.chars().count() > 2048 {
         return Err("URL must be non-empty and bounded in length".to_string());
     }
-    let scheme = url.split("://").next().unwrap_or("").to_lowercase();
+    // RFC 3986 §3.1: Scheme is terminated by the first colon ':'
+    let scheme = url
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
     let allowed = match scheme.as_str() {
         "https" => validate_https_url(&url),
         "mailto" => validate_mailto_url(&url),
@@ -45,9 +50,10 @@ pub fn open_external_url(url: String, token: String) -> Result<(), String> {
         ));
     }
 
-    // Open with the OS default handler. A missing handler (e.g. nothing
-    // registered for kyberpipe://) is surfaced, not silently swallowed.
+    // Open with the OS default handler.
+    // Pass "--" so a URL starting with a dash is never parsed as a command flag (CWE-88).
     std::process::Command::new("xdg-open")
+        .arg("--")
         .arg(&url)
         .spawn()
         .map_err(|e| format!("Failed to open URL: {e}"))?;
@@ -114,17 +120,20 @@ fn validate_pairing_deep_link(url: &str) -> bool {
     validate_pairing_payload(data)
 }
 
+/// Maximum allowable uncompressed size for pairing deep-link payloads (64 KiB).
+const MAX_DECOMPRESSED_PAYLOAD_BYTES: u64 = 64 * 1024;
+
 /// Decode base64(zlib) and verify the embedded pairing token + cert pin.
+/// Hardened with bounded decompression to prevent Zip Bombs (CWE-409).
 fn validate_pairing_payload(data: &str) -> bool {
     let decoded = match base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data) {
         Ok(d) => d,
         Err(_) => return false,
     };
     let mut out = Vec::new();
-    let ok = flate2::read::ZlibDecoder::new(decoded.as_slice())
-        .read_to_end(&mut out)
-        .is_ok();
-    if !ok {
+    let decoder = flate2::read::ZlibDecoder::new(decoded.as_slice());
+    let mut limited = decoder.take(MAX_DECOMPRESSED_PAYLOAD_BYTES + 1);
+    if limited.read_to_end(&mut out).is_err() || out.len() as u64 > MAX_DECOMPRESSED_PAYLOAD_BYTES {
         return false;
     }
     let Ok(json) = serde_json::from_slice::<serde_json::Value>(&out) else {
@@ -162,6 +171,7 @@ mod tests {
         assert!(!validate_https_url("data:text/plain;base64,AAAA"));
 
         assert!(validate_mailto_url("mailto:user@example.com"));
+        assert!(validate_mailto_url("mailto:user@sub.example.com?subject=Hello"));
         assert!(!validate_mailto_url("mailto:user@"));
         assert!(!validate_mailto_url("mailto:@example.com"));
         assert!(!validate_mailto_url("mailto:notanemail"));
@@ -206,5 +216,17 @@ mod tests {
             b"not zlib json at all",
         );
         assert!(!validate_pairing_payload(&garbage));
+
+        // Test decompression bomb rejection (> 64 KiB)
+        let large_json = format!(
+            r#"{{"pairing_nonce_hex":"0123456789abcdef0123456789abcdef","server_cert_hash":"{}","junk":"{}"}}"#,
+            "0".repeat(64),
+            "x".repeat(70000)
+        );
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+        std::io::Write::write_all(&mut encoder, large_json.as_bytes()).unwrap();
+        let bomb = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, encoder.finish().unwrap());
+        assert!(!validate_pairing_payload(&bomb), "decompression bomb rejected");
     }
 }

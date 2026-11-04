@@ -270,120 +270,130 @@ pub(crate) async fn handle_pairing(
             .to_string()
             .into_bytes();
     }
-    if !ciphertext.is_empty() {
-        // AUDIT F6: the ML-KEM decapsulation, session-key derivation and SAS
-        // computation are CPU-heavy and can block on keyring RPC. Running them
-        // inline on the accept-loop task would starve the 2-worker IO runtime
-        // (a single slow pairing would stop accepting new connections). Delegate
-        // to the tokio blocking pool exactly like `build_poll_response` does.
-        let kem_outcome = {
-            let pair = s.get_keypair();
-            // AUDIT F14: `get_keypair()` returns a raw PqKeyPair clone whose
-            // private halves would linger in freed heap when the clone drops.
-            // The private-half clones extracted below are consumed by
-            // `decapsulate_pq_secret`, which zeroizes them; the `pair` clone
-            // itself is zeroized here before it drops.
-            let pair_for_blocking = pair.map(|mut p| {
-                let out = (p.mlkem_pk.clone(), p.mlkem_sk.clone(), p.x25519_sk.clone());
-                use zeroize::Zeroize;
-                p.zeroize();
-                out
-            });
-            let client_pk = client_pk.clone();
-            tokio::task::spawn_blocking(move || {
-                let (our_mlkem_pk, our_mlkem_sk, our_x25519_sk) = pair_for_blocking?;
-                let shared_secret =
-                    core_crypto::decapsulate_pq_secret(ciphertext, our_x25519_sk, our_mlkem_sk)
-                        .ok()?;
-                let ss_for_sas = shared_secret.clone();
-                // Canonical domain-separation salt — same bytes both platforms
-                // consume (audit finding #2). Never re-encode at a call site.
-                let salt = core_crypto::crypto::SESSION_KEY_DERIVATION_SALT.to_vec();
-                let sk = core_crypto::derive_session_key(shared_secret, salt).ok()?;
-                let sas = if client_pk.is_empty() {
-                    None
-                } else {
-                    core_crypto::generate_sas_code(our_mlkem_pk, client_pk, ss_for_sas.clone()).ok()
-                };
-                Some((
-                    hex::encode(&sk),
-                    hex::encode(&ss_for_sas),
-                    sas.unwrap_or_default(),
-                ))
-            })
-            .await
-            .unwrap_or(None)
-        };
-        if let Some((sk_hex, ss_hex, sas_code)) = kem_outcome {
-            s.set_pending_session_key(SecureString::new(sk_hex));
-            s.set_pending_shared_secret(SecureString::new(ss_hex));
-            // AUDIT FINDING #10 (phone-side SAS echo): the phone must have
-            // echoed the SAS IT computed from the same KEM shared secret. This
-            // is verified BEFORE any human-typed SAS is ever accepted, so a
-            // compromised renderer (webview XSS) can no longer auto-complete
-            // the out-of-band verification by reading `get_pairing_status` and
-            // calling `confirm_pairing_sas` — it would need the phone's echo,
-            // which only a device that completed the KEM with the matching
-            // secret can produce. A missing or mismatched echo is a protocol
-            // violation and the pairing is rejected.
-            if !client_pk.is_empty()
-                && !sas_code.is_empty()
-                && (supplied_sas_hex.is_empty() || supplied_sas_hex != sas_code)
-            {
-                s.add_log(
-                    "[Pairing] Rejected: phone SAS echo missing or does not match the server-computed SAS (audit finding #10)"
-                        .to_string(),
-                );
-                s.fail_pairing();
-                return r#"{"status":"error","reason":"SAS echo mismatch"}"#
-                    .to_string()
-                    .into_bytes();
-            }
-
-            // Audit finding #11: the pinned client identity is the
-            // TLS-OBSERVED certificate hash captured at handshake time
-            // (already stored above) — never the client-claimed hash
-            // from the request body. The claimed hash, when present, is
-            // used ONLY as a cross-check and must equal the connection
-            // hash; a mismatch is a protocol violation (the client is
-            // not presenting the identity it claims).
-            if !cert_hash.is_empty() && !peer_cert_hash.is_empty() && cert_hash != peer_cert_hash {
-                s.add_log(
-                    "[Pairing] Rejected: client-claimed cert hash does not match the TLS-presented certificate".to_string(),
-                );
-                s.fail_pairing();
-                return r#"{"status":"error","reason":"Certificate hash mismatch"}"#
-                    .to_string()
-                    .into_bytes();
-            }
-
-            if !client_pk.is_empty() {
-                s.set_pairing_initiator_pk(hex::encode(&client_pk));
-            }
-            if !client_x25519_pk.is_empty() {
-                s.set_pairing_initiator_x25519_pk(hex::encode(&client_x25519_pk));
-            }
+    if ciphertext.is_empty() || client_pk.is_empty() || client_x25519_pk.is_empty() {
+        s.add_log(
+            "[Pairing] Rejected: handshake payload missing required public key(s) or ciphertext"
+                .to_string(),
+        );
+        s.fail_pairing();
+        return r#"{"status":"error","reason":"Missing public key or ciphertext"}"#
+            .to_string()
+            .into_bytes();
+    }
+    if client_x25519_pk.len() != 32 {
+        s.add_log(format!(
+            "[Pairing] Rejected: invalid client X25519 public key length: expected 32, got {}",
+            client_x25519_pk.len()
+        ));
+        s.fail_pairing();
+        return r#"{"status":"error","reason":"Invalid client X25519 public key length"}"#
+            .to_string()
+            .into_bytes();
+    }
+    // AUDIT F6: the ML-KEM decapsulation, session-key derivation and SAS
+    // computation are CPU-heavy and can block on keyring RPC. Running them
+    // inline on the accept-loop task would starve the 2-worker IO runtime
+    // (a single slow pairing would stop accepting new connections). Delegate
+    // to the tokio blocking pool exactly like `build_poll_response` does.
+    let kem_outcome = {
+        let pair = s.get_keypair();
+        // AUDIT F14: `get_keypair()` returns a raw PqKeyPair clone whose
+        // private halves would linger in freed heap when the clone drops.
+        // The private-half clones extracted below are consumed by
+        // `decapsulate_pq_secret`, which zeroizes them; the `pair` clone
+        // itself is zeroized here before it drops.
+        let pair_for_blocking = pair.map(|mut p| {
+            let out = (p.mlkem_pk.clone(), p.mlkem_sk.clone(), p.x25519_sk.clone());
+            use zeroize::Zeroize;
+            p.zeroize();
+            out
+        });
+        let client_pk = client_pk.clone();
+        tokio::task::spawn_blocking(move || {
+            let (our_mlkem_pk, our_mlkem_sk, our_x25519_sk) = pair_for_blocking?;
+            let shared_secret =
+                core_crypto::decapsulate_pq_secret(ciphertext, our_x25519_sk, our_mlkem_sk)
+                    .ok()?;
+            let ss_for_sas = shared_secret.clone();
+            // Canonical domain-separation salt — same bytes both platforms
+            // consume (audit finding #2). Never re-encode at a call site.
+            let salt = core_crypto::crypto::SESSION_KEY_DERIVATION_SALT.to_vec();
+            let sk = core_crypto::derive_session_key(shared_secret, salt).ok()?;
+            let sas = core_crypto::generate_sas_code(our_mlkem_pk, client_pk, ss_for_sas.clone()).ok();
+            Some((
+                hex::encode(&sk),
+                hex::encode(&ss_for_sas),
+                sas.unwrap_or_default(),
+            ))
+        })
+        .await
+        .unwrap_or(None)
+    };
+    if let Some((sk_hex, ss_hex, sas_code)) = kem_outcome {
+        // AUDIT FINDING #10 (phone-side SAS echo): the phone must have
+        // echoed the SAS IT computed from the same KEM shared secret. This
+        // is verified BEFORE any human-typed SAS is ever accepted, so a
+        // compromised renderer (webview XSS) can no longer auto-complete
+        // the out-of-band verification by reading `get_pairing_status` and
+        // calling `confirm_pairing_sas` — it would need the phone's echo,
+        // which only a device that completed the KEM with the matching
+        // secret can produce. A missing or mismatched echo is a protocol
+        // violation and the pairing is rejected.
+        if sas_code.is_empty()
+            || supplied_sas_hex.is_empty()
+            || supplied_sas_hex != sas_code
+        {
             s.add_log(
-                "[Session] Derived session key from KEM handshake (pending SAS confirmation)"
+                "[Pairing] Rejected: phone SAS echo missing or does not match the server-computed SAS (audit finding #10)"
                     .to_string(),
             );
+            s.fail_pairing();
+            return r#"{"status":"error","reason":"SAS echo mismatch"}"#
+                .to_string()
+                .into_bytes();
+        }
 
-            if !client_pk.is_empty() && !sas_code.is_empty() {
-                s.set_sas_code(sas_code);
-                s.add_log("[Session] SAS code generated — awaiting OOB verification".to_string());
-                // Transition: PendingKem → SasPending.
-                s.promote_to_sas_pending();
-                // AUDIT FINDING #15 (single-use nonce): the QR nonce has served
-                // its purpose for THIS phone. Consuming it means a SECOND phone
-                // that read the same QR (or an attacker who observed it) can no
-                // longer reuse it to race the pairing slot — a fresh nonce is
-                // re-issued only when the user builds a NEW QR. This bounds the
-                // slot race to a single legitimate attempt per QR.
-                let consumed_nonce = s.consume_pairing_nonce();
-                s.add_log(format!(
-                    "[Pairing] QR pairing nonce consumed (single-use) — {} slot locked to this attempt",
-                    if consumed_nonce.is_empty() { "no nonce" } else { "nonce" }
-                ));
+        // Audit finding #11: the pinned client identity is the
+        // TLS-OBSERVED certificate hash captured at handshake time
+        // (already stored above) — never the client-claimed hash
+        // from the request body. The claimed hash, when present, is
+        // used ONLY as a cross-check and must equal the connection
+        // hash; a mismatch is a protocol violation (the client is
+        // not presenting the identity it claims).
+        if !cert_hash.is_empty() && !peer_cert_hash.is_empty() && cert_hash != peer_cert_hash {
+            s.add_log(
+                "[Pairing] Rejected: client-claimed cert hash does not match the TLS-presented certificate".to_string(),
+            );
+            s.fail_pairing();
+            return r#"{"status":"error","reason":"Certificate hash mismatch"}"#
+                .to_string()
+                .into_bytes();
+        }
+
+        s.set_pending_session_key(SecureString::new(sk_hex));
+        s.set_pending_shared_secret(SecureString::new(ss_hex));
+        s.set_pairing_initiator_pk(hex::encode(&client_pk));
+        s.set_pairing_initiator_x25519_pk(hex::encode(&client_x25519_pk));
+        s.add_log(
+            "[Session] Derived session key from KEM handshake (pending SAS confirmation)"
+                .to_string(),
+        );
+
+        s.set_sas_code(sas_code);
+        s.add_log("[Session] SAS code generated — awaiting OOB verification".to_string());
+        // Transition: PendingKem → SasPending.
+        s.promote_to_sas_pending();
+        // AUDIT FINDING #15 (single-use nonce): the QR nonce has served
+        // its purpose for THIS phone. Consuming it means a SECOND phone
+        // that read the same QR (or an attacker who observed it) can no
+        // longer reuse it to race the pairing slot — a fresh nonce is
+        // re-issued only when the user builds a NEW QR. This bounds the
+        // slot race to a single legitimate attempt per QR.
+        let consumed_nonce = s.consume_pairing_nonce();
+        s.add_log(format!(
+            "[Pairing] QR pairing nonce consumed (single-use) — {} slot locked to this attempt",
+            if consumed_nonce.is_empty() { "no nonce" } else { "nonce" }
+        ));
                 // Push the SAS to the webview so the UI can render the
                 // verification modal (audit finding #7 — the modal was
                 // previously dead code because nothing populated it).
@@ -410,8 +420,6 @@ pub(crate) async fn handle_pairing(
                     .unwrap_or_default()
                     .into_bytes();
             }
-        }
-    }
 
     s.fail_pairing();
     s.add_log("[Pairing] Handshake failed: KEM decapsulation error".to_string());

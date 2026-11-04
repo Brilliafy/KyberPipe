@@ -48,6 +48,25 @@ impl RatchetEncryptedMessage {
                 "Ratchet TLV rekey payload must be all-or-nothing (partial set)".into(),
             ));
         }
+        if self.nonce.len() != 12 {
+            return Err(KyberError::SerializationError(format!(
+                "Ratchet TLV nonce has invalid length: expected 12, got {}",
+                self.nonce.len()
+            )));
+        }
+        if self.ciphertext.is_empty() {
+            return Err(KyberError::SerializationError(
+                "Ratchet TLV ciphertext cannot be empty".into(),
+            ));
+        }
+        if let Some(x) = &self.rekey_x25519_pk {
+            if x.len() != 32 {
+                return Err(KyberError::SerializationError(format!(
+                    "Ratchet TLV rekey_x has invalid length: expected 32, got {}",
+                    x.len()
+                )));
+            }
+        }
         let has_rekey = present == 3;
         let mut buf = Vec::with_capacity(6 + self.nonce.len() + self.ciphertext.len() + 48);
         buf.push(0x01); // version
@@ -94,7 +113,18 @@ impl RatchetEncryptedMessage {
             Ok(take(len, what)?.to_vec())
         };
         let nonce = read_bytes("nonce")?;
+        if nonce.len() != 12 {
+            return Err(KyberError::SerializationError(format!(
+                "Ratchet TLV nonce has invalid length: expected 12, got {}",
+                nonce.len()
+            )));
+        }
         let ciphertext = read_bytes("ciphertext")?;
+        if ciphertext.is_empty() {
+            return Err(KyberError::SerializationError(
+                "Ratchet TLV ciphertext cannot be empty".into(),
+            ));
+        }
         let (rekey_x25519_pk, rekey_mlkem_pk, rekey_ciphertext) = if has_rekey {
             let x = read_bytes("rekey_x")?;
             let m = read_bytes("rekey_m")?;
@@ -107,10 +137,22 @@ impl RatchetEncryptedMessage {
                     "Ratchet TLV rekey payload contains empty field(s)".into(),
                 ));
             }
+            if x.len() != 32 {
+                return Err(KyberError::SerializationError(format!(
+                    "Ratchet TLV rekey_x has invalid length: expected 32, got {}",
+                    x.len()
+                )));
+            }
             (Some(x), Some(m), Some(ct))
         } else {
             (None, None, None)
         };
+        if cursor != data.len() {
+            return Err(KyberError::SerializationError(format!(
+                "Ratchet TLV contains {} unparsed trailing bytes",
+                data.len() - cursor
+            )));
+        }
         Ok(Self {
             nonce,
             ciphertext,
@@ -199,9 +241,40 @@ mod golden_tests {
         let mut bytes = vec![0x01, 0x01];
         bytes.extend_from_slice(&12u32.to_be_bytes());
         bytes.extend_from_slice(&[0u8; 12]);
-        bytes.extend_from_slice(&0u32.to_be_bytes());
-        bytes.extend_from_slice(&[0u8; 0]);
+        bytes.extend_from_slice(&1u32.to_be_bytes());
+        bytes.extend_from_slice(&[0u8; 1]);
         bytes.extend_from_slice(&0u32.to_be_bytes()); // empty rekey_x
         assert!(RatchetEncryptedMessage::from_binary(&bytes).is_err());
+
+        // Invalid nonce length (e.g. 11 bytes)
+        let mut invalid_nonce = vec![0x01, 0x00];
+        invalid_nonce.extend_from_slice(&11u32.to_be_bytes());
+        invalid_nonce.extend_from_slice(&[0u8; 11]);
+        invalid_nonce.extend_from_slice(&4u32.to_be_bytes());
+        invalid_nonce.extend_from_slice(&[0u8; 4]);
+        assert!(RatchetEncryptedMessage::from_binary(&invalid_nonce).is_err());
+
+        // Invalid rekey_x length (e.g. 16 bytes instead of 32)
+        let mut invalid_x = vec![0x01, 0x01];
+        invalid_x.extend_from_slice(&12u32.to_be_bytes());
+        invalid_x.extend_from_slice(&[0u8; 12]);
+        invalid_x.extend_from_slice(&4u32.to_be_bytes());
+        invalid_x.extend_from_slice(&[0u8; 4]);
+        invalid_x.extend_from_slice(&16u32.to_be_bytes());
+        invalid_x.extend_from_slice(&[0u8; 16]);
+        invalid_x.extend_from_slice(&1184u32.to_be_bytes());
+        invalid_x.extend_from_slice(&[0u8; 1184]);
+        invalid_x.extend_from_slice(&1088u32.to_be_bytes());
+        invalid_x.extend_from_slice(&[0u8; 1088]);
+        assert!(RatchetEncryptedMessage::from_binary(&invalid_x).is_err());
+
+        // Unparsed trailing bytes
+        let mut trailing = vec![0x01, 0x00];
+        trailing.extend_from_slice(&12u32.to_be_bytes());
+        trailing.extend_from_slice(&[0u8; 12]);
+        trailing.extend_from_slice(&4u32.to_be_bytes());
+        trailing.extend_from_slice(&[0u8; 4]);
+        trailing.extend_from_slice(&[0x99, 0x99]); // 2 trailing bytes
+        assert!(RatchetEncryptedMessage::from_binary(&trailing).is_err());
     }
 }

@@ -2,6 +2,7 @@ use super::KyberError;
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
+use zeroize::Zeroizing;
 
 /// Keyed-HMAC type alias.
 type HmacSha256 = Hmac<Sha256>;
@@ -36,10 +37,10 @@ pub(crate) fn compute_secret_hash(master_secret: &[u8]) -> [u8; 32] {
 /// `verify_key` (embedded in every share) binds the whole share set together
 /// and rejects cross-split substitution — shares from different splits carry
 /// different keys.
-pub(crate) fn derive_share_mac_key(verify_key: &[u8; 32]) -> [u8; 32] {
+pub(crate) fn derive_share_mac_key(verify_key: &[u8; 32]) -> Zeroizing<[u8; 32]> {
     let hk = Hkdf::<Sha256>::new(Some(b"kyberpipe-shamir-hmac-v2"), verify_key);
-    let mut okm = [0u8; 32];
-    let _ = hk.expand(b"share-integrity", &mut okm);
+    let mut okm = Zeroizing::new([0u8; 32]);
+    let _ = hk.expand(b"share-integrity", &mut *okm);
     okm
 }
 
@@ -59,7 +60,8 @@ fn mac_input(share: &ShamirShare) -> Vec<u8> {
 /// Keyed HMAC-SHA256 integrity tag for a share, keyed by the per-split PUBLIC
 /// verification key.
 pub(crate) fn compute_share_mac(verify_key: &[u8; 32], share: &ShamirShare) -> [u8; 32] {
-    let mut mac = HmacSha256::new_from_slice(&derive_share_mac_key(verify_key))
+    let mac_key = derive_share_mac_key(verify_key);
+    let mut mac = HmacSha256::new_from_slice(&*mac_key)
         .expect("HMAC key is 32 bytes");
     mac.update(&mac_input(share));
     mac.finalize().into_bytes().into()
@@ -271,10 +273,10 @@ pub fn reconstruct_secret_shamir(shares: &[Vec<u8>], k: usize) -> Result<Vec<u8>
             "Insufficient shares to reconstruct secret".into(),
         ));
     }
-    let secret_len = shares[0].len() - 2;
-    if secret_len == 0 {
+    if shares[0].len() <= 2 {
         return Err(KyberError::CryptoError("Share data too short".into()));
     }
+    let secret_len = shares[0].len() - 2;
     // Validate all shares have consistent length
     for share in shares {
         if share.len() != shares[0].len() {
@@ -546,5 +548,15 @@ mod tests {
             reconstruct_shamir_with_meta(&set, 2).is_err(),
             "adaptive forgery must be caught by the secret-hash backstop"
         );
+    }
+
+    #[test]
+    fn test_short_shares_rejected_without_underflow() {
+        let shares = vec![vec![1], vec![2]];
+        assert!(reconstruct_secret_shamir(&shares, 2).is_err());
+        let empty_shares = vec![vec![], vec![]];
+        assert!(reconstruct_secret_shamir(&empty_shares, 2).is_err());
+        let two_byte_shares = vec![vec![1, 2], vec![2, 3]];
+        assert!(reconstruct_secret_shamir(&two_byte_shares, 2).is_err());
     }
 }

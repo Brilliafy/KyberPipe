@@ -41,6 +41,12 @@ pub(crate) fn advance_receiving_chain(
     generation: u32,
     max_skip: usize,
 ) -> Result<AdvanceResult, KyberError> {
+    if target_seq < base_seq {
+        return Err(KyberError::CryptoError(format!(
+            "Target sequence {} is less than base sequence {}",
+            target_seq, base_seq
+        )));
+    }
     if target_seq > base_seq {
         let diff = (target_seq - base_seq) as usize;
         if diff > max_skip {

@@ -52,6 +52,14 @@ pub async fn query_stun_server(stun_host: &str) -> Result<SocketAddr, KyberError
         )));
     }
 
+    parse_stun_response(&buf[..len], &cached_tx_id)
+}
+
+pub(crate) fn parse_stun_response(
+    buf: &[u8],
+    cached_tx_id: &[u8; 12],
+) -> Result<SocketAddr, KyberError> {
+    let len = buf.len();
     if len < 20 {
         return Err(KyberError::NetworkError(
             "STUN response too short".to_string(),
@@ -85,13 +93,11 @@ pub async fn query_stun_server(stun_host: &str) -> Result<SocketAddr, KyberError
     let mut mapped_addr: Option<SocketAddr> = None;
     let mut fingerprint_ok: Option<bool> = None;
 
-    // Track for FINGERPRINT CRC32 validation
-    let _original_len = len;
-
     while pos < len {
         if pos + 4 > len {
             break;
         }
+        let attr_start = pos;
         let attr_type = u16::from_be_bytes([buf[pos], buf[pos + 1]]);
         let attr_len = u16::from_be_bytes([buf[pos + 2], buf[pos + 3]]) as usize;
         pos += 4;
@@ -154,15 +160,11 @@ pub async fn query_stun_server(stun_host: &str) -> Result<SocketAddr, KyberError
                         attr_value[2],
                         attr_value[3],
                     ]);
-                    // Compute CRC32 over the entire STUN message up to the FINGERPRINT
-                    // attribute, with the FINGERPRINT attribute's value replaced by 0.
-                    // The FINGERPRINT starts at (pos - 4 - attr_len - padding).
-                    // We compute CRC32 from byte 0 to the start of FINGERPRINT value.
-                    let fp_value_start = pos - attr_len; // Start of FINGERPRINT value (4 bytes)
-                    let mut crc_input = buf[..fp_value_start].to_vec();
-                    // Append 4 zero bytes for the CRC32 field per RFC 5389
-                    crc_input.extend_from_slice(&[0u8; 4]);
-                    let computed_crc32 = crc32fast::hash(&crc_input) ^ 0x5354554e;
+                    // RFC 5389 §15.5: "The value of the attribute is computed as the CRC-32
+                    // of the STUN message up to (but excluding) the FINGERPRINT attribute itself,
+                    // XOR'd with the 32-bit value 0x5354554e... So, the 32-bit CRC covers the STUN
+                    // message up to, but not including, the FINGERPRINT attribute header."
+                    let computed_crc32 = crc32fast::hash(&buf[..attr_start]) ^ 0x5354554e;
                     fingerprint_ok = Some(computed_crc32 == claimed_crc32);
                     if !fingerprint_ok.unwrap() {
                         tracing::warn!("STUN FINGERPRINT validation failed");
@@ -193,4 +195,110 @@ pub async fn query_stun_server(stun_host: &str) -> Result<SocketAddr, KyberError
     Err(KyberError::NetworkError(
         "No valid mapped address found in STUN response".to_string(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    fn create_test_stun_message(
+        tx_id: &[u8; 12],
+        ip: Ipv4Addr,
+        port: u16,
+        include_fingerprint: bool,
+    ) -> Vec<u8> {
+        let mut msg = Vec::new();
+        // STUN Success Response: 0x0101
+        msg.extend_from_slice(&0x0101u16.to_be_bytes());
+        // Length field placeholder (2 bytes)
+        msg.extend_from_slice(&0x0000u16.to_be_bytes());
+        // Magic Cookie: 0x2112A442
+        msg.extend_from_slice(&0x2112A442u32.to_be_bytes());
+        // Transaction ID (12 bytes)
+        msg.extend_from_slice(tx_id);
+
+        // XOR-MAPPED-ADDRESS attribute:
+        // Type: 0x0020, Length: 8
+        msg.extend_from_slice(&0x0020u16.to_be_bytes());
+        msg.extend_from_slice(&0x0008u16.to_be_bytes());
+        msg.push(0x00); // reserved
+        msg.push(0x01); // IPv4 family
+        let xport = port ^ 0x2112;
+        msg.extend_from_slice(&xport.to_be_bytes());
+        let ip_octets = ip.octets();
+        let cookie_bytes = 0x2112A442u32.to_be_bytes();
+        let xip = [
+            ip_octets[0] ^ cookie_bytes[0],
+            ip_octets[1] ^ cookie_bytes[1],
+            ip_octets[2] ^ cookie_bytes[2],
+            ip_octets[3] ^ cookie_bytes[3],
+        ];
+        msg.extend_from_slice(&xip);
+
+        if include_fingerprint {
+            // Include FINGERPRINT attribute:
+            // STUN length field in header must include all attributes including FINGERPRINT (8 bytes)
+            let total_attr_len = (msg.len() - 20 + 8) as u16;
+            msg[2..4].copy_from_slice(&total_attr_len.to_be_bytes());
+
+            // Type 0x8028, Length 4
+            msg.extend_from_slice(&0x8028u16.to_be_bytes());
+            msg.extend_from_slice(&0x0004u16.to_be_bytes());
+            // Compute CRC-32 over message up to (excluding) FINGERPRINT header
+            let crc = crc32fast::hash(&msg[..msg.len() - 4]) ^ 0x5354554e;
+            msg.extend_from_slice(&crc.to_be_bytes());
+        } else {
+            let total_attr_len = (msg.len() - 20) as u16;
+            msg[2..4].copy_from_slice(&total_attr_len.to_be_bytes());
+        }
+
+        msg
+    }
+
+    #[test]
+    fn test_parse_stun_response_with_valid_fingerprint() {
+        let tx_id = [7u8; 12];
+        let expected_ip = Ipv4Addr::new(203, 0, 113, 195);
+        let expected_port = 54321;
+        let msg = create_test_stun_message(&tx_id, expected_ip, expected_port, true);
+
+        let parsed = parse_stun_response(&msg, &tx_id).expect("valid stun response with fingerprint");
+        assert_eq!(parsed, SocketAddr::new(IpAddr::V4(expected_ip), expected_port));
+    }
+
+    #[test]
+    fn test_parse_stun_response_without_fingerprint() {
+        let tx_id = [42u8; 12];
+        let expected_ip = Ipv4Addr::new(198, 51, 100, 1);
+        let expected_port = 12345;
+        let msg = create_test_stun_message(&tx_id, expected_ip, expected_port, false);
+
+        let parsed = parse_stun_response(&msg, &tx_id).expect("valid stun response without fingerprint");
+        assert_eq!(parsed, SocketAddr::new(IpAddr::V4(expected_ip), expected_port));
+    }
+
+    #[test]
+    fn test_parse_stun_response_tampered_fingerprint_rejected() {
+        let tx_id = [9u8; 12];
+        let mut msg = create_test_stun_message(&tx_id, Ipv4Addr::new(1, 2, 3, 4), 8080, true);
+        // Tamper with last byte of CRC32
+        let last = msg.len() - 1;
+        msg[last] ^= 0xFF;
+
+        let err = parse_stun_response(&msg, &tx_id).unwrap_err();
+        assert!(matches!(err, KyberError::NetworkError(_)));
+        assert!(err.to_string().contains("FINGERPRINT validation failed"));
+    }
+
+    #[test]
+    fn test_parse_stun_response_tx_id_mismatch() {
+        let tx_id = [1u8; 12];
+        let wrong_tx_id = [2u8; 12];
+        let msg = create_test_stun_message(&tx_id, Ipv4Addr::new(10, 0, 0, 1), 9000, true);
+
+        let err = parse_stun_response(&msg, &wrong_tx_id).unwrap_err();
+        assert!(matches!(err, KyberError::NetworkError(_)));
+        assert!(err.to_string().contains("transaction ID mismatch"));
+    }
 }

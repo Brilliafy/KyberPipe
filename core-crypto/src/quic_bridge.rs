@@ -381,16 +381,21 @@ pub fn get_or_reconnect_for(peer_key: &str) -> Result<Connection, KyberError> {
                 ));
             }
         }
-        if guard.state == ReconnectState::Done {
-            guard.state = ReconnectState::Idle;
+        // Check if an active, healthy connection is already available in connections()
+        // (e.g. established by the reconnect worker or another concurrent thread).
+        {
             let map = connections().lock().unwrap_or_else(|e| e.into_inner());
             if let Some(mc) = map.get(peer_key) {
                 if let Some(conn) = &mc.conn {
                     if conn.close_reason().is_none() {
+                        guard.state = ReconnectState::Idle;
                         return Ok(conn.clone());
                     }
                 }
             }
+        }
+        if guard.state == ReconnectState::Done {
+            guard.state = ReconnectState::Idle;
             return Err(KyberError::NetworkError(
                 "QUIC reconnect completed but connection unavailable".into(),
             ));
@@ -444,22 +449,22 @@ pub fn get_or_reconnect_for(peer_key: &str) -> Result<Connection, KyberError> {
         )),
     };
 
+    // Store the successfully reconnected connection into the map BEFORE notifying
+    // waiting threads so that awakened waiters immediately see the new connection.
+    if let Ok(ref conn) = result {
+        let mut map = connections().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(mc) = map.get_mut(peer_key) {
+            mc.conn = Some(conn.clone());
+            mc.last_activity = std::time::Instant::now();
+        }
+    }
+
     {
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         guard.state = ReconnectState::Done;
     }
     cvar.notify_all();
-    match result {
-        Ok(conn) => {
-            let mut map = connections().lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(mc) = map.get_mut(peer_key) {
-                mc.conn = Some(conn.clone());
-                mc.last_activity = std::time::Instant::now();
-            }
-            Ok(conn)
-        }
-        Err(e) => Err(e),
-    }
+    result
 }
 
 /// Run one peer's reconnect on a DEDICATED blocking-pool thread (audit #7).

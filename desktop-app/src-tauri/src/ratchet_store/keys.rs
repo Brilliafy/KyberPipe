@@ -71,11 +71,7 @@ pub fn store_pairing_keypair_to_keyring(pair: &core_crypto::PqKeyPair) {
     // string that serialized them) before they are dropped.
     x25519_sk_hex.zeroize();
     mlkem_sk_hex.zeroize();
-    unsafe {
-        for b in json.as_bytes_mut() {
-            *b = 0;
-        }
-    }
+    json.zeroize();
 }
 
 /// Load the persisted pairing keypair from the OS keyring, if present.
