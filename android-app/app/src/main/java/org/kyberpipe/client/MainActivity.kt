@@ -1,6 +1,10 @@
 package org.kyberpipe.client
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
@@ -12,7 +16,10 @@ import kotlinx.coroutines.*
 import org.kyberpipe.client.components.*
 import org.kyberpipe.client.crash.CrashLogger
 import org.kyberpipe.client.deeplink.DeepLinkHandler
+import org.kyberpipe.client.service.FileTransferClient
+import org.kyberpipe.client.service.KyberPipePollEngine
 import org.kyberpipe.client.service.PipeService
+import org.kyberpipe.client.state.ClipboardState
 import org.kyberpipe.client.utils.PermissionHelper
 import org.kyberpipe.client.utils.RatchetSessionRestorer
 import org.kyberpipe.client.utils.SettingsManager
@@ -67,6 +74,7 @@ class MainActivity : FragmentActivity() {
             deepLinkData.value = result.data
             deepLinkWarning.value = result.warning
         }
+        handleShareIntent(intent)
 
         setContent {
             var themeMode by remember { mutableStateOf(settingsManager.themeMode) }
@@ -99,6 +107,71 @@ class MainActivity : FragmentActivity() {
         if (result.valid && result.data != null) {
             deepLinkData.value = result.data
             deepLinkWarning.value = result.warning
+        }
+        handleShareIntent(intent)
+    }
+
+    private fun handleShareIntent(intent: Intent?) {
+        if (intent == null) return
+        val action = intent.action
+        val type = intent.type ?: return
+
+        when (action) {
+            Intent.ACTION_SEND -> {
+                if (type.startsWith("text/")) {
+                    val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
+                    if (!sharedText.isNullOrEmpty()) {
+                        val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        clipboard.setPrimaryClip(ClipData.newPlainText("KyberPipe Shared Text", sharedText))
+                        KyberPipePollEngine.recordActivity()
+                        KyberPipePollEngine.triggerImmediateSync()
+                        Toast.makeText(this, "Synced text to paired desktop", Toast.LENGTH_SHORT).show()
+                    }
+                } else {
+                    @Suppress("DEPRECATION")
+                    val fileUri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                    } else {
+                        intent.getParcelableExtra(Intent.EXTRA_STREAM)
+                    }
+                    if (fileUri != null) {
+                        transferSharedFiles(listOf(fileUri))
+                    }
+                }
+            }
+            Intent.ACTION_SEND_MULTIPLE -> {
+                @Suppress("DEPRECATION")
+                val uris = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
+                }
+                if (!uris.isNullOrEmpty()) {
+                    transferSharedFiles(uris)
+                }
+            }
+        }
+    }
+
+    private fun transferSharedFiles(uris: List<Uri>) {
+        val peerId = settingsManager.peerRatchetIdentity
+        if (peerId.isEmpty()) {
+            Toast.makeText(this, "KyberPipe: Device not paired with PC", Toast.LENGTH_LONG).show()
+            return
+        }
+
+        Toast.makeText(this, "Sending ${uris.size} file(s) to PC...", Toast.LENGTH_SHORT).show()
+        mainScope.launch(Dispatchers.IO) {
+            for (uri in uris) {
+                val res = FileTransferClient.sendFile(this@MainActivity, uri, peerId)
+                withContext(Dispatchers.Main) {
+                    if (res.success) {
+                        Toast.makeText(this@MainActivity, "Sent ${res.fileName} to PC", Toast.LENGTH_SHORT).show()
+                    } else {
+                        Toast.makeText(this@MainActivity, "Send failed: ${res.error}", Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
         }
     }
 

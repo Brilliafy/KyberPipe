@@ -70,6 +70,9 @@ fn is_private_or_restricted(addr: &std::net::IpAddr) -> bool {
 /// to a private/link-local/metadata target (AUDIT #18).
 fn resolve_feed_endpoint(url: &str) -> Result<(String, u16, String, std::net::SocketAddr), String> {
     let url_str = url.trim();
+    if url_str.contains('\r') || url_str.contains('\n') {
+        return Err("URL contains forbidden CRLF characters".into());
+    }
     let https = url_str.starts_with("https://");
     let http = url_str.starts_with("http://");
     if !http && !https {
@@ -236,6 +239,9 @@ fn native_https_fetch(
                     response.extend_from_slice(&buf[..n]);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    return extract_http_body(&response);
+                }
                 Err(e) => return Err(format!("HTTPS read error: {e}")),
             }
         }
@@ -243,8 +249,14 @@ fn native_https_fetch(
         // read timeout; a timeout (WouldBlock) means no further data arrived
         // within the window — treat the (connection-close) response as done.
         match conn.complete_io(&mut stream) {
+            Ok((0, 0)) => {
+                return extract_http_body(&response);
+            }
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                return extract_http_body(&response);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
                 return extract_http_body(&response);
             }
             Err(e) => return Err(format!("HTTPS I/O error: {e}")),
@@ -254,6 +266,18 @@ fn native_https_fetch(
 
 fn extract_http_body(response: &[u8]) -> Result<String, String> {
     let response_str = String::from_utf8_lossy(response);
+    let status_line = response_str.lines().next().unwrap_or("");
+    let status_code: Option<u16> = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok());
+
+    match status_code {
+        Some(code) if (200..=299).contains(&code) => {}
+        Some(code) => return Err(format!("HTTP request failed with status {code}")),
+        None => return Err("Invalid HTTP status line".into()),
+    }
+
     if let Some(body_start) = response_str.find("\r\n\r\n") {
         Ok(response_str[body_start + 4..].trim().to_string())
     } else {
@@ -355,4 +379,29 @@ pub fn push_sensor_reading(
     let pkt = SensorPacket { lux, timestamp };
     state.add_sensor_packet(pkt);
     state.get_sensor_history()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_extract_http_body_success_200() {
+        let resp = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nhello world";
+        assert_eq!(extract_http_body(resp).unwrap(), "hello world");
+    }
+
+    #[test]
+    fn test_extract_http_body_rejects_non_2xx() {
+        let resp_404 = b"HTTP/1.1 404 Not Found\r\nContent-Type: text/html\r\n\r\n<html>404</html>";
+        assert!(extract_http_body(resp_404).is_err());
+        let resp_500 = b"HTTP/1.1 500 Internal Server Error\r\n\r\nerror";
+        assert!(extract_http_body(resp_500).is_err());
+    }
+
+    #[test]
+    fn test_resolve_feed_endpoint_rejects_crlf() {
+        assert!(resolve_feed_endpoint("https://example.com/api\r\nHost: evil.com").is_err());
+        assert!(resolve_feed_endpoint("http://example.com/api\nHost: evil.com").is_err());
+    }
 }

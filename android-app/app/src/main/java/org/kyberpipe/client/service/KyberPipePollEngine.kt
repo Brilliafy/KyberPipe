@@ -43,8 +43,25 @@ import org.kyberpipe.client.utils.SettingsManager
 object KyberPipePollEngine {
 
     private const val TAG = "KyberPipePollEngine"
-    private const val POLL_INTERVAL_MS = 2500L
+    private const val POLL_INTERVAL_ACTIVE_MS = 2500L
+    private const val POLL_INTERVAL_IDLE_MS = 45_000L
+    private const val IDLE_THRESHOLD_MS = 15_000L
     private const val MAX_BACKOFF_MS = 30_000L
+
+    @Volatile
+    private var lastActivityTimestamp = System.currentTimeMillis()
+    private val wakeChannel = kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.CONFLATED)
+
+    /** Record activity to keep poll loop in high-responsiveness active mode and wake the channel. */
+    fun recordActivity() {
+        lastActivityTimestamp = System.currentTimeMillis()
+        wakeChannel.trySend(Unit)
+    }
+
+    /** Trigger an immediate poll roundtrip (e.g. on new local clipboard or user interaction). */
+    fun triggerImmediateSync() {
+        recordActivity()
+    }
 
     /** Single poll result — everything the UI needs to render from. */
     data class PollUpdate(
@@ -281,7 +298,11 @@ object KyberPipePollEngine {
                     backoffMs = (backoffMs * 2).coerceAtMost(MAX_BACKOFF_MS)
                     continue
                 }
-                delay(POLL_INTERVAL_MS)
+                val isIdle = System.currentTimeMillis() - lastActivityTimestamp > IDLE_THRESHOLD_MS
+                val nextDelay = if (isIdle) POLL_INTERVAL_IDLE_MS else POLL_INTERVAL_ACTIVE_MS
+                kotlinx.coroutines.withTimeoutOrNull(nextDelay) {
+                    wakeChannel.receive()
+                }
             }
         }
         Log.i(TAG, "Poll engine started (single loop)")

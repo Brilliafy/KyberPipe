@@ -17,6 +17,7 @@ pub const STREAM_POLL: u8 = 0x04;
 pub const STREAM_UNPAIR: u8 = 0x05;
 pub const STREAM_REKEY_ACK: u8 = 0x06;
 pub const STREAM_SMS: u8 = 0x07;
+pub const STREAM_FILE: u8 = 0x08;
 
 /// Maximum message body size (1 MB) — clipboard/media payloads
 pub const MAX_MESSAGE_SIZE: usize = 1024 * 1024;

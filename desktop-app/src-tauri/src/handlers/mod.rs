@@ -1,4 +1,5 @@
 mod clipboard;
+mod file;
 mod media;
 mod pairing;
 /// AUDIT #20 (structural decomposition): the former `handlers/pairing.rs`
@@ -14,6 +15,7 @@ mod unpair;
 mod wire_format_tests;
 
 pub(crate) use clipboard::handle_clipboard;
+pub(crate) use file::handle_file;
 pub(crate) use media::handle_media;
 pub(crate) use pairing::{handle_pairing, DESKTOP_SESSION_KEY_HANDLE};
 #[cfg(test)]

@@ -15,8 +15,12 @@ pub fn generate_shamir_recovery_shares(
     }
     let keyring_entry = keyring::Entry::new("kyberpipe", "master_identity_key")
         .map_err(|e| format!("Keyring access failed: {e}"))?;
-    let mut master_secret_hex = keyring_entry.get_password().map_err(|_| {
-        "No master identity key found in OS keychain. Generate a keypair first.".to_string()
+    let mut master_secret_hex = keyring_entry.get_password().or_else(|_| {
+        crate::ratchet_store::load_pairing_keypair_from_keyring()
+            .map(|kp| hex::encode(&kp.x25519_sk))
+            .ok_or_else(|| {
+                "No master identity key found in OS keychain. Generate a keypair first.".to_string()
+            })
     })?;
     let master_secret = zeroize::Zeroizing::new(
         hex::decode(&master_secret_hex)

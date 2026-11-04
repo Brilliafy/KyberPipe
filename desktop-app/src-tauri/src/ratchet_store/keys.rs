@@ -67,6 +67,9 @@ pub fn store_pairing_keypair_to_keyring(pair: &core_crypto::PqKeyPair) {
     if let Ok(entry) = keyring::Entry::new("kyberpipe", KEYRING_PAIRING_KEYPAIR) {
         let _ = entry.set_password(&json);
     }
+    if let Ok(entry) = keyring::Entry::new("kyberpipe", "master_identity_key") {
+        let _ = entry.set_password(&x25519_sk_hex);
+    }
     // Zeroize the transient secret-bearing buffers (hex strings + the JSON
     // string that serialized them) before they are dropped.
     x25519_sk_hex.zeroize();

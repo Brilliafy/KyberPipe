@@ -243,4 +243,14 @@ class SettingsManager(context: Context) : org.kyberpipe.client.service.PollSetti
     var notificationPermissionShown: Boolean
         get() = prefs.getBoolean("notification_permission_shown", false)
         set(value) = prefs.edit().putBoolean("notification_permission_shown", value).apply()
+
+    /// Ambient light hardware polling gate (default false — prevents continuous battery drain).
+    var ambientLightAutomationEnabled: Boolean
+        get() = prefs.getBoolean("ambient_light_automation_enabled", false)
+        set(value) = prefs.edit().putBoolean("ambient_light_automation_enabled", value).apply()
+
+    /// Media playback control policy from paired PC: "always_allow", "ask_first", "disabled"
+    var mediaControlPolicy: String
+        get() = prefs.getString("media_control_policy", "always_allow") ?: "always_allow"
+        set(value) = prefs.edit().putString("media_control_policy", value).apply()
 }

@@ -253,6 +253,10 @@ class PollTransport(
             }
         }
 
+        if (remoteClipboard != null || pendingMediaAction != null) {
+            KyberPipePollEngine.recordActivity()
+        }
+
         emit(
             KyberPipePollEngine.PollUpdate(
                 connected = color.equals("green", ignoreCase = true),

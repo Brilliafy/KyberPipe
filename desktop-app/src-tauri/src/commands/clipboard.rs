@@ -159,10 +159,42 @@ pub fn read_real_clipboard(token: String) -> Result<String, String> {
     read_real_clipboard_internal()
 }
 
+/// Check if the current Wayland/X11 clipboard has password-manager sensitive hints
+/// (e.g. KeePassXC, 1Password, Bitwarden, KDE Klipper secret flag).
+pub fn is_clipboard_marked_sensitive() -> bool {
+    if std::env::var("WAYLAND_DISPLAY").is_ok() {
+        if let Ok(output) = std::process::Command::new("wl-paste")
+            .arg("-l")
+            .output()
+        {
+            if output.status.success() {
+                let targets = String::from_utf8_lossy(&output.stdout);
+                for line in targets.lines() {
+                    let trimmed = line.trim();
+                    if trimmed == "x-kde-passwordManagerHint"
+                        || trimmed.starts_with("application/x-keepassxc")
+                        || trimmed.starts_with("application/x-1password")
+                        || trimmed.starts_with("application/x-bitwarden")
+                        || trimmed == "application/x-secret"
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 /// The trusted Rust-side clipboard read (used by the poll loop and the gated
 /// Tauri command). No renderer involvement, so no gesture token is required
 /// here.
 pub fn read_real_clipboard_internal() -> Result<String, String> {
+    if is_clipboard_marked_sensitive() {
+        tracing::debug!("[Clipboard] Ignored sensitive clipboard payload (password manager)");
+        return Err("Sensitive clipboard content ignored".to_string());
+    }
+
     if has_display_session() {
         // Bounded native read: never let a wedged compositor connection block
         // the poll handler.

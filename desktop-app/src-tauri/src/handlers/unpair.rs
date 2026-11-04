@@ -100,6 +100,10 @@ pub(crate) async fn handle_unpair(s: Arc<AppState>, peer_cert_hash: String, peer
         crate::ratchet_store::wipe_keyring_entries();
         core_crypto::network::tls_config::store_tofu_cert_hash(String::new());
         crate::ratchet_store::clear_ratchet_store();
+        s.set_connection_status("DISCONNECTED".to_string());
+        s.set_connection_method("None".to_string());
+        s.set_connection_color("red".to_string());
+        s.add_log("[Pairing] Primary device unpaired via QUIC — session state cleared".to_string());
     } else {
         // ── SECONDARY peer: keep the primary's global pairing + keyring ────
         // intact. Only this peer's session/store/watermark/mapping were removed
@@ -110,8 +114,4 @@ pub(crate) async fn handle_unpair(s: Arc<AppState>, peer_cert_hash: String, peer
         ));
     }
     s.save_settings();
-    s.set_connection_status("DISCONNECTED".to_string());
-    s.set_connection_method("None".to_string());
-    s.set_connection_color("red".to_string());
-    s.add_log("[Pairing] Unpaired via QUIC — session state cleared".to_string());
 }

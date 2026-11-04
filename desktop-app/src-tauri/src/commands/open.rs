@@ -46,10 +46,14 @@ pub fn open_external_url(url: String, token: String) -> Result<(), String> {
         ));
     }
 
+    if url.starts_with('-') {
+        return Err("URL cannot start with a dash".to_string());
+    }
+
     // Open with the OS default handler.
-    // Pass "--" so a URL starting with a dash is never parsed as a command flag (CWE-88).
+    // Note: xdg-open does not accept '--' (it fails with "xdg-open: unexpected option '--'").
+    // The scheme check above strictly ensures the URL starts with https://, mailto:, or kyberpipe://.
     std::process::Command::new("xdg-open")
-        .arg("--")
         .arg(&url)
         .spawn()
         .map_err(|e| format!("Failed to open URL: {e}"))?;

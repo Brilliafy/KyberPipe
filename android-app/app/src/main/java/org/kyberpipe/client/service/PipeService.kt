@@ -25,7 +25,7 @@ import kotlinx.coroutines.launch
 
 class PipeService : Service() {
 
-    private lateinit var sensorDriver: SensorDriver
+    private var sensorDriver: SensorDriver? = null
     private val CHANNEL_ID = "kyberpipe_service_channel"
     private var isKeepAliveActive = false
     private lateinit var serviceScope: CoroutineScope
@@ -77,24 +77,28 @@ class PipeService : Service() {
         val notification = buildForegroundNotification("PQC Engine & Network Discovery Active")
         startForeground(1001, notification)
 
-        val sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
-        sensorDriver = SensorDriver(
-            sensorManager,
-            deltaThresholdLux = 2.0f,
-            minPollIntervalMs = 500L
-        ) { lux, timestamp ->
-            try {
-                val sensorJson = JSONObject().apply {
-                    put("type", "sensor_ambient_light")
-                    put("lux", lux.toDouble())
-                    put("timestamp", timestamp.toULong())
-                }.toString()
-                Log.d("KyberpipeService", "Sensor packet emitted: $sensorJson")
-            } catch (e: Exception) {
-                Log.e("KyberpipeService", "Failed to create sensor packet: ${e.message}")
+        val settings = org.kyberpipe.client.utils.SettingsManager(this)
+        if (settings.ambientLightAutomationEnabled) {
+            val sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
+            val driver = SensorDriver(
+                sensorManager,
+                deltaThresholdLux = 2.0f,
+                minPollIntervalMs = 500L
+            ) { lux, timestamp ->
+                try {
+                    val sensorJson = JSONObject().apply {
+                        put("type", "sensor_ambient_light")
+                        put("lux", lux.toDouble())
+                        put("timestamp", timestamp.toULong())
+                    }.toString()
+                    Log.d("KyberpipeService", "Sensor packet emitted: $sensorJson")
+                } catch (e: Exception) {
+                    Log.e("KyberpipeService", "Failed to create sensor packet: ${e.message}")
+                }
             }
+            driver.start()
+            sensorDriver = driver
         }
-        sensorDriver.start()
 
         startAdaptiveHeartbeatLoop()
         // Start the real sync engine (QUIC bridge + encrypted poll loop).
@@ -140,7 +144,8 @@ class PipeService : Service() {
             wakeLockRefCount.set(0)
         }
         serviceScope.cancel()
-        sensorDriver.stop()
+        sensorDriver?.stop()
+        sensorDriver = null
         Log.i("KyberpipeService", "PipeService stopped.")
     }
 

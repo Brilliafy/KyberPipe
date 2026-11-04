@@ -1,6 +1,8 @@
 mod commands;
 mod executor;
 mod handlers;
+mod ipc;
+mod mpris;
 mod portal;
 mod ratchet_store;
 mod state;
@@ -16,6 +18,7 @@ use commands::*;
 use state::AppState;
 use std::fs;
 use std::panic;
+use tauri::Manager;
 
 fn setup_panic_hook() {
     panic::set_hook(Box::new(|panic_info| {
@@ -256,12 +259,63 @@ pub fn run() {
             // Expose the AppHandle to the pairing handler so SAS/complete/timeout
             // transitions can be pushed to the webview (audit finding #7).
             let _ = crate::handlers::APP_HANDLE.set(app.handle().clone());
-            crate::sync_server::start_local_sync_server(state_clone);
+            crate::sync_server::start_local_sync_server(state_clone.clone());
+            crate::ipc::start_ipc_server(state_clone.clone());
+            crate::mpris::start_mpris_service(state_clone.clone());
+
+            // Setup System Tray
+            let quit_i = tauri::menu::MenuItem::with_id(app, "quit", "Quit KyberPipe", true, None::<&str>)?;
+            let show_i = tauri::menu::MenuItem::with_id(app, "show", "Open KyberPipe", true, None::<&str>)?;
+            let menu = tauri::menu::Menu::with_items(app, &[&show_i, &quit_i])?;
+
+            let mut builder = tauri::tray::TrayIconBuilder::new()
+                .menu(&menu)
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "quit" => {
+                        app.exit(0);
+                    }
+                    "show" => {
+                        if let Some(window) = app.get_webview_window("main") {
+                            let _ = window.show();
+                            let _ = window.set_focus();
+                        }
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let tauri::tray::TrayIconEvent::Click {
+                        button: tauri::tray::MouseButton::Left,
+                        button_state: tauri::tray::MouseButtonState::Up,
+                        ..
+                    } = event {
+                        let app = tray.app_handle();
+                        if let Some(window) = app.get_webview_window("main") {
+                            let _ = window.show();
+                            let _ = window.set_focus();
+                        }
+                    }
+                });
+
+            if let Some(icon) = app.default_window_icon() {
+                builder = builder.icon(icon.clone());
+            }
+
+            let _tray = builder.build(app)?;
+
             Ok(())
         })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let _ = window.hide();
+                api.prevent_close();
+            }
+        })
         // ── Command surface, registered per-TIER (audit finding #20) ────────
-        // Tier 0: read-only queries — no token required.
+        // All Tiers must be registered in a single generate_handler! invocation,
+        // because successive invoke_handler calls overwrite the handler in Tauri Builder.
         .invoke_handler(tauri::generate_handler![
+            // Tier 0: read-only queries — no token required.
             get_system_info,
             get_connection_status,
             get_connection_status_full,
@@ -279,10 +333,8 @@ pub fn run() {
             get_pairing_config,
             read_real_clipboard,
             list_mock_files,
-        ])
-        // Tier 1: state mutation — driven by a real user gesture in the UI;
-        // no extra token (the renderer is the trusted local frontend).
-        .invoke_handler(tauri::generate_handler![
+            // Tier 1: state mutation — driven by a real user gesture in the UI;
+            // no extra token (the renderer is the trusted local frontend).
             generate_keypair,
             save_settings,
             push_sensor_reading,
@@ -304,17 +356,15 @@ pub fn run() {
             get_beacon_signing_key,
             confirm_pairing_sas,
             toggle_neural_anomaly_engine,
-        ])
-        // Tier 2: privileged/destructive — EVERY command first calls
-        // `gate_tier2(action, token)` (or consumes a user-gesture token
-        // internally via `consume_privilege_token`), consuming the single-use
-        // token issued by `request_privilege_token`. Enforcement is per-TIER
-        // (uniform), not ad-hoc per command. `generate_shamir_recovery_shares`
-        // and `reconstruct_key_from_shamir_shares` are classified here — they
-        // consume tokens internally (they handle the master identity key), so
-        // listing them in Tier 1 would disagree with their internal gate
-        // (audit finding #10).
-        .invoke_handler(tauri::generate_handler![
+            // Tier 2: privileged/destructive — EVERY command first calls
+            // `gate_tier2(action, token)` (or consumes a user-gesture token
+            // internally via `consume_privilege_token`), consuming the single-use
+            // token issued by `request_privilege_token`. Enforcement is per-TIER
+            // (uniform), not ad-hoc per command. `generate_shamir_recovery_shares`
+            // and `reconstruct_key_from_shamir_shares` are classified here — they
+            // consume tokens internally (they handle the master identity key), so
+            // listing them in Tier 1 would disagree with their internal gate
+            // (audit finding #10).
             request_privilege_token,
             check_stepup_authorization,
             delete_connection,
@@ -323,6 +373,7 @@ pub fn run() {
             bind_pkcs11_yubikey_hardware_token,
             grant_file_access,
             open_local_file,
+            send_file_to_phone,
             // AUDIT F17: external URL opening is token-gated + scheme
             // allowlisted (opener:default was dropped from the capability).
             open_external_url,

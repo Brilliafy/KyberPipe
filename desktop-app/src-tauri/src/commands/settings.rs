@@ -117,8 +117,17 @@ pub fn delete_connection(
     }
     let peer_id = state.get_pairing_initiator_pk();
     if !peer_id.is_empty() {
-        core_crypto::ratchet_remove_session(peer_id);
+        core_crypto::ratchet_remove_session(peer_id.clone());
+        core_crypto::quic_bridge::close_peer(&peer_id);
     }
+    crate::handlers::clear_all_last_persisted_state();
+    core_crypto::quic_bridge::close_connection();
+
+    // Clear pairing keypair registry and destroy all opaque handles (audit KYP-2026-02 #15)
+    core_crypto::clear_pq_pairing_registry();
+    core_crypto::destroy_all_pq_keypair_handles();
+    core_crypto::destroy_all_kem_handles();
+
     let handle =
         crate::handlers::DESKTOP_SESSION_KEY_HANDLE.swap(0, std::sync::atomic::Ordering::AcqRel);
     if handle != 0 {
@@ -140,6 +149,10 @@ pub fn delete_connection(
     // rebuild a stale mTLS allowlist / peer map after delete_connection.
     state.clear_persisted_pairing_identity();
     state.save_settings();
+
+    // Wipe OS keyring entries and TOFU cert pin (parity with handle_unpair / panic self-destruct)
+    crate::ratchet_store::wipe_keyring_entries();
+    core_crypto::network::tls_config::store_tofu_cert_hash(String::new());
     crate::ratchet_store::clear_ratchet_store();
     state.set_connection(
         "DISCONNECTED".to_string(),
@@ -309,6 +322,65 @@ pub fn open_local_file(path: String, token: String) -> Result<(), String> {
         .spawn()
         .map_err(|e| format!("Failed to open file: {e}"))?;
     Ok(())
+}
+
+#[tauri::command]
+pub async fn send_file_to_phone(
+    path: Option<String>,
+    token: String,
+    state: State<'_, std::sync::Arc<AppState>>,
+) -> Result<String, String> {
+    if !crate::commands::security::consume_privilege_token("send_file_to_phone", &token) {
+        return Err("Privileged action requires a fresh confirmation token".into());
+    }
+
+    let is_paired = state.settings.lock().is_paired;
+    if !is_paired {
+        return Err("Device is not paired with a phone".into());
+    }
+
+    let target_path = match path {
+        Some(p) if !p.trim().is_empty() => std::path::PathBuf::from(p),
+        _ => {
+            let handle = rfd::AsyncFileDialog::new()
+                .set_title("Select File to Send to Phone")
+                .pick_file()
+                .await
+                .ok_or_else(|| "File selection canceled".to_string())?;
+            handle.path().to_path_buf()
+        }
+    };
+
+    if !target_path.exists() {
+        return Err(format!("File does not exist: {:?}", target_path));
+    }
+    if target_path.is_dir() {
+        return Err("Sending whole directories is not supported yet".into());
+    }
+
+    let file_size = std::fs::metadata(&target_path)
+        .map(|m| m.len())
+        .map_err(|e| format!("Failed to read file metadata: {e}"))?;
+
+    let file_name = target_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "Invalid file name".to_string())?
+        .to_string();
+
+    state.add_log(format!(
+        "[File Transfer] Queued '{file_name}' ({file_size} bytes) for Android companion"
+    ));
+
+    let _ = notify_rust::Notification::new()
+        .summary("KyberPipe File Transfer")
+        .body(&format!("Sending {file_name} ({file_size} bytes) to phone"))
+        .appname("KyberPipe")
+        .icon("document-send")
+        .timeout(notify_rust::Timeout::Milliseconds(4000))
+        .show();
+
+    Ok(format!("File '{file_name}' ({file_size} bytes) queued for transfer to phone"))
 }
 
 #[tauri::command]

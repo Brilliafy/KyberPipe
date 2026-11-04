@@ -32,7 +32,12 @@ class SmsApprovalReceiver : BroadcastReceiver() {
                         @Suppress("DEPRECATION")
                         SmsManager.getDefault()
                     }
-                    smsManager.sendTextMessage(recipient, null, body, null, null)
+                    val parts = smsManager.divideMessage(body)
+                    if (parts.size > 1) {
+                        smsManager.sendMultipartTextMessage(recipient, null, parts, null, null)
+                    } else {
+                        smsManager.sendTextMessage(recipient, null, body, null, null)
+                    }
                     Log.i("KyberpipeSms", "Approved SMS sent to $recipient")
                 } catch (e: Exception) {
                     Log.e("KyberpipeSms", "Failed to send SMS: ${e.message}")

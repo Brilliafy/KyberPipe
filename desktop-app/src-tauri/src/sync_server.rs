@@ -13,11 +13,11 @@
 //!   unauthenticated poll/unpair hole.
 
 use crate::handlers::{
-    handle_clipboard, handle_media, handle_pairing, handle_poll, handle_sms, handle_unpair,
+    handle_clipboard, handle_file, handle_media, handle_pairing, handle_poll, handle_sms, handle_unpair,
 };
 use crate::state::AppState;
 use core_crypto::quic_app::{
-    BoxFuture, QuicFrame, STREAM_CLIPBOARD, STREAM_MEDIA, STREAM_PAIRING, STREAM_POLL, STREAM_SMS,
+    BoxFuture, QuicFrame, STREAM_CLIPBOARD, STREAM_FILE, STREAM_MEDIA, STREAM_PAIRING, STREAM_POLL, STREAM_SMS,
     STREAM_UNPAIR,
 };
 use sha2::Digest;
@@ -190,6 +190,12 @@ pub async fn run_server_dispatch(
     };
 
     let s = state.clone();
+    let on_file = move |body: Vec<u8>, peer_id: String| -> BoxFuture<Vec<u8>> {
+        let s = s.clone();
+        Box::pin(handle_file(body, peer_id, s))
+    };
+
+    let s = state.clone();
     let on_poll = move |body: Vec<u8>, peer_id: String| -> BoxFuture<Vec<u8>> {
         let s = s.clone();
         Box::pin(handle_poll(body, peer_id, s))
@@ -207,6 +213,7 @@ pub async fn run_server_dispatch(
     let poll_cb = std::sync::Arc::new(on_poll);
     let unpair_cb = std::sync::Arc::new(on_unpair);
     let sms_cb = std::sync::Arc::new(on_sms);
+    let file_cb = std::sync::Arc::new(on_file);
 
     // ── Resource budgets (audit finding #8) ──────────────────────────────────
     // A pre-pairing desktop is a public pairing server on 0.0.0.0:9876. Without
@@ -261,6 +268,7 @@ pub async fn run_server_dispatch(
                 let poll_cb = poll_cb.clone();
                 let unpair_cb = unpair_cb.clone();
                 let sms_cb = sms_cb.clone();
+                let file_cb = file_cb.clone();
                 // Refuse connections beyond the budget immediately: the
                 // connecting peer sees a dropped handshake instead of being
                 // queued, so the accept loop and the pairing path cannot be
@@ -294,6 +302,7 @@ pub async fn run_server_dispatch(
                                 let poll_cb = poll_cb.clone();
                                 let unpair_cb = unpair_cb.clone();
                                 let sms_cb = sms_cb.clone();
+                                let file_cb = file_cb.clone();
                                 let peer_cert_hash = peer_cert_hash.clone();
                                 let per_conn = per_conn_streams.clone();
                                 let global_stream = global_stream.clone();
@@ -415,6 +424,10 @@ pub async fn run_server_dispatch(
                                         STREAM_SMS => QuicFrame {
                                             stream_type: STREAM_SMS,
                                             body: sms_cb(body, peer_id.clone()).await,
+                                        },
+                                        STREAM_FILE => QuicFrame {
+                                            stream_type: STREAM_FILE,
+                                            body: file_cb(body, peer_id.clone()).await,
                                         },
                                         _ => QuicFrame {
                                             stream_type,

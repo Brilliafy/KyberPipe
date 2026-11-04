@@ -40,6 +40,22 @@ class ClipboardState(
         clipboardManager.addPrimaryClipChangedListener {
             val clipData = clipboardManager.primaryClip
             if (clipData != null && clipData.itemCount > 0) {
+                // Zero-Trust: filter sensitive clipboard data (e.g. 1Password, Bitwarden, KeePass, incognito)
+                val description = clipData.description
+                if (description != null) {
+                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                        if (description.extras?.getBoolean(android.content.ClipDescription.EXTRA_IS_SENSITIVE, false) == true) {
+                            addLog("[Clipboard] Ignored sensitive clipboard payload (EXTRA_IS_SENSITIVE)")
+                            return@addPrimaryClipChangedListener
+                        }
+                    }
+                    if (description.extras?.getBoolean("android.content.extra.IS_SENSITIVE", false) == true ||
+                        description.extras?.getBoolean("is_sensitive", false) == true) {
+                        addLog("[Clipboard] Ignored sensitive clipboard payload (password manager)")
+                        return@addPrimaryClipChangedListener
+                    }
+                }
+
                 val text = clipData.getItemAt(0).text?.toString() ?: ""
                 if (text.isNotEmpty()) {
                     val exists = clipboardList.any { it.text == text }
@@ -78,6 +94,7 @@ class ClipboardState(
                                         if (!isActive) return@launch
                                         try {
                                             uniffi.core_crypto.quicSendAndRecv(0x02.toUByte(), jsonBody)
+                                            org.kyberpipe.client.service.KyberPipePollEngine.recordActivity()
                                         } catch (e: Exception) {
                                             addLog("[Clipboard] QUIC sync failed: ${e.message}")
                                         }
@@ -177,14 +194,23 @@ class MediaState(
 
     fun onPollUpdate(update: KyberPipePollEngine.PollUpdate) {
         update.pendingMediaAction?.let { idx ->
-            // AUDIT P4-1(b): surface a phone-side confirmation INSTEAD of
-            // firing. `peekPendingMediaAction` returns the action title +
-            // package without touching the PendingIntent; the fire happens
-            // only after the user approves in the dialog.
             val info = org.kyberpipe.client.receiver.NotificationHook
                 .peekPendingMediaAction(idx)
             if (info != null) {
-                pendingTrigger = MediaTriggerRequest(idx, info.first, info.second)
+                val settings = org.kyberpipe.client.utils.SettingsManager(context)
+                val policy = settings.mediaControlPolicy
+                if (policy == "always_allow" && settings.isPaired) {
+                    val sent = org.kyberpipe.client.receiver.NotificationHook.triggerMediaAction(idx)
+                    if (sent) {
+                        addLog("[Media] Triggered media action '${info.first}' from PC (policy: always_allow)")
+                    } else {
+                        addLog("[Media] Media action index $idx not dispatched (stale or rate-limited)")
+                    }
+                } else if (policy == "ask_first") {
+                    pendingTrigger = MediaTriggerRequest(idx, info.first, info.second)
+                } else {
+                    addLog("[Media] Media action from PC blocked by policy ($policy)")
+                }
             } else {
                 addLog("[Media] Media action index $idx not dispatched (stale, out-of-range, or rate-limited)")
             }

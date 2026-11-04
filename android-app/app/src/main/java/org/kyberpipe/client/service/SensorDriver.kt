@@ -17,12 +17,15 @@ class SensorDriver(
     private var lightSensor: Sensor? = sensorManager.getDefaultSensor(Sensor.TYPE_LIGHT)
     private var motionSensor: Sensor? = sensorManager.getDefaultSensor(Sensor.TYPE_SIGNIFICANT_MOTION)
     private var isStationary = false
+    private var isStarted = false
     private var lastLightValue: Float = -1.0f
     private var lastEmitTimestampMs: Long = 0L
 
     fun start() {
+        if (isStarted) return
         lightSensor?.let {
             sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_NORMAL)
+            isStarted = true
             Log.i("KyberpipeSensorDriver", "Ambient light sensor listener registered.")
         } ?: run {
             Log.w("KyberpipeSensorDriver", "Ambient light sensor unavailable on device.")
@@ -33,7 +36,9 @@ class SensorDriver(
     }
 
     fun stop() {
+        if (!isStarted) return
         sensorManager.unregisterListener(this)
+        isStarted = false
         Log.i("KyberpipeSensorDriver", "Ambient light sensor polling stopped.")
     }
 

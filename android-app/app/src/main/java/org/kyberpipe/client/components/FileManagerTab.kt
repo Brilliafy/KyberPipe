@@ -25,9 +25,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.kyberpipe.client.utils.PermissionHelper
 import org.kyberpipe.client.utils.SettingsManager
 import java.io.File
@@ -225,22 +227,30 @@ fun FileManagerTab(
             title = { Text(file.name, fontSize = 16.sp) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    if (isConnected) {
+                    if (isConnected && !file.isDir) {
                         TextButton(onClick = {
-                            Toast.makeText(context, "Copying ${file.name} to PC...", Toast.LENGTH_SHORT).show()
+                            val peerId = settings.peerRatchetIdentity
+                            if (peerId.isEmpty()) {
+                                Toast.makeText(context, "Cannot send: PC not paired", Toast.LENGTH_SHORT).show()
+                            } else {
+                                Toast.makeText(context, "Sending ${file.name} to PC...", Toast.LENGTH_SHORT).show()
+                                val fileUri = Uri.fromFile(File(file.path))
+                                MainScope().launch(Dispatchers.IO) {
+                                    val res = org.kyberpipe.client.service.FileTransferClient.sendFile(context, fileUri, peerId)
+                                    kotlinx.coroutines.withContext(Dispatchers.Main) {
+                                        if (res.success) {
+                                            Toast.makeText(context, "Sent ${res.fileName} to PC", Toast.LENGTH_SHORT).show()
+                                        } else {
+                                            Toast.makeText(context, "Transfer failed: ${res.error}", Toast.LENGTH_LONG).show()
+                                        }
+                                    }
+                                }
+                            }
                             contextMenuFile = null
                         }, modifier = Modifier.fillMaxWidth()) {
                             Icon(Icons.Default.Computer, null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(8.dp))
-                            Text("Copy to PC")
-                        }
-                        TextButton(onClick = {
-                            Toast.makeText(context, "Moving ${file.name} to PC...", Toast.LENGTH_SHORT).show()
-                            contextMenuFile = null
-                        }, modifier = Modifier.fillMaxWidth()) {
-                            Icon(Icons.Default.Computer, null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(8.dp))
-                            Text("Move to PC")
+                            Text("Send to PC")
                         }
                         HorizontalDivider()
                     }

@@ -2,8 +2,40 @@ use crate::error::KyberError;
 use std::net::SocketAddr;
 use tokio::net::UdpSocket;
 
+/// Normalize a STUN host string so it always includes a port for DNS resolution.
+/// Defaults to standard STUN port 19302 if omitted.
+pub(crate) fn normalize_stun_host(stun_host: &str) -> String {
+    let trimmed = stun_host.trim();
+    if trimmed.parse::<SocketAddr>().is_ok() {
+        return trimmed.to_string();
+    }
+    if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => format!("{v4}:19302"),
+            std::net::IpAddr::V6(v6) => format!("[{v6}]:19302"),
+        };
+    }
+    if trimmed.starts_with('[') {
+        if let Some(closing) = trimmed.find(']') {
+            let after = &trimmed[closing + 1..];
+            if after.starts_with(':') {
+                return trimmed.to_string();
+            } else {
+                return format!("{trimmed}:19302");
+            }
+        }
+    }
+    if let Some((_host, port)) = trimmed.rsplit_once(':') {
+        if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) {
+            return trimmed.to_string();
+        }
+    }
+    format!("{trimmed}:19302")
+}
+
 pub async fn query_stun_server(stun_host: &str) -> Result<SocketAddr, KyberError> {
-    let addrs = tokio::net::lookup_host(stun_host).await.map_err(|e| {
+    let normalized = normalize_stun_host(stun_host);
+    let addrs = tokio::net::lookup_host(&normalized).await.map_err(|e| {
         KyberError::NetworkError(format!("STUN host lookup failed for {stun_host}: {e}"))
     })?;
 
@@ -102,7 +134,9 @@ pub(crate) fn parse_stun_response(
 
     while pos < effective_len {
         if pos + 4 > effective_len {
-            break;
+            return Err(KyberError::NetworkError(
+                "Truncated STUN attribute header".to_string(),
+            ));
         }
         let attr_start = pos;
         let attr_type = u16::from_be_bytes([buf[pos], buf[pos + 1]]);
@@ -112,7 +146,9 @@ pub(crate) fn parse_stun_response(
         // Validate attr_len before accessing attr_value — attacker-controlled
         // length values could cause out-of-bounds reads.
         if attr_len > 512 || pos + attr_len > effective_len {
-            break;
+            return Err(KyberError::NetworkError(format!(
+                "Malformed STUN attribute length {attr_len} exceeds message bounds"
+            )));
         }
         let attr_value = &buf[pos..pos + attr_len];
         pos += attr_len;
@@ -120,7 +156,13 @@ pub(crate) fn parse_stun_response(
         // 4-byte alignment padding per RFC 5389 §15
         // (STUN attributes are 4-byte aligned in the message)
         let padded_len = (attr_len + 3) & !3;
-        pos += padded_len - attr_len;
+        let padding = padded_len - attr_len;
+        if pos + padding > effective_len {
+            return Err(KyberError::NetworkError(
+                "STUN attribute padding exceeds message bounds".to_string(),
+            ));
+        }
+        pos += padding;
 
         match attr_type {
             0x0001 => {
@@ -201,6 +243,12 @@ pub(crate) fn parse_stun_response(
         }
     }
 
+    if pos != effective_len {
+        return Err(KyberError::NetworkError(format!(
+            "STUN message length mismatch: parsed {pos} bytes, expected {effective_len}"
+        )));
+    }
+
     // Audit KYP-2026-02 #5: a FINGERPRINT MISMATCH is FATAL — the CRC32
     // FINGERPRINT is not a MAC, but a mismatch still proves the response was
     // corrupted or synthesized, and must never be accepted "with a warning".
@@ -226,6 +274,54 @@ pub(crate) fn parse_stun_response(
 mod tests {
     use super::*;
     use std::net::{IpAddr, Ipv4Addr};
+
+    #[test]
+    fn test_normalize_stun_host() {
+        assert_eq!(
+            normalize_stun_host("stun.l.google.com"),
+            "stun.l.google.com:19302"
+        );
+        assert_eq!(
+            normalize_stun_host("stun.l.google.com:3478"),
+            "stun.l.google.com:3478"
+        );
+        assert_eq!(normalize_stun_host("192.0.2.1"), "192.0.2.1:19302");
+        assert_eq!(normalize_stun_host("192.0.2.1:3478"), "192.0.2.1:3478");
+        assert_eq!(normalize_stun_host("2001:db8::1"), "[2001:db8::1]:19302");
+        assert_eq!(
+            normalize_stun_host("[2001:db8::1]:3478"),
+            "[2001:db8::1]:3478"
+        );
+    }
+
+    #[test]
+    fn test_parse_stun_response_truncated_attribute_fails() {
+        let tx_id = [7u8; 12];
+        let mut msg = create_test_stun_message(&tx_id, Ipv4Addr::new(1, 2, 3, 4), 1234, false);
+        // Append a 2-byte truncated attribute header and increment message length field by 4
+        let orig_len = u16::from_be_bytes([msg[2], msg[3]]);
+        msg[2..4].copy_from_slice(&(orig_len + 4).to_be_bytes());
+        msg.extend_from_slice(&[0x00, 0x01]); // only 2 bytes instead of 4
+
+        let err = parse_stun_response(&msg, &tx_id).unwrap_err();
+        assert!(matches!(err, KyberError::NetworkError(_)));
+    }
+
+    #[test]
+    fn test_parse_stun_response_attribute_length_overflow_fails() {
+        let tx_id = [7u8; 12];
+        let mut msg = create_test_stun_message(&tx_id, Ipv4Addr::new(1, 2, 3, 4), 1234, false);
+        // Append an attribute with length greater than effective_len
+        let orig_len = u16::from_be_bytes([msg[2], msg[3]]);
+        msg[2..4].copy_from_slice(&(orig_len + 8).to_be_bytes());
+        msg.extend_from_slice(&0x0001u16.to_be_bytes()); // attr type
+        msg.extend_from_slice(&100u16.to_be_bytes()); // attr len exceeds remaining 4 bytes
+        msg.extend_from_slice(&[0u8; 4]);
+
+        let err = parse_stun_response(&msg, &tx_id).unwrap_err();
+        assert!(matches!(err, KyberError::NetworkError(_)));
+        assert!(err.to_string().contains("exceeds message bounds"));
+    }
 
     fn create_test_stun_message(
         tx_id: &[u8; 12],
