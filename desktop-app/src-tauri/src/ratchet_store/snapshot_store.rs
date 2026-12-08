@@ -5,10 +5,10 @@
 //! snapshot wrap key from `super::keys` before it reaches disk; the
 //! watermark/rollback policy lives in `super::watermark`.
 
-use super::keys::{wrap_key, KEYRING_RATCHET_WATERMARK};
+use super::keys::{KEYRING_RATCHET_WATERMARK, wrap_key};
 use super::watermark::{
-    is_rollback, load_watermarks, merge_watermark, save_watermarks, snapshot_watermark,
-    watermark_path, Watermark,
+    Watermark, is_rollback, load_watermarks, merge_watermark, save_watermarks, snapshot_watermark,
+    watermark_path,
 };
 
 use std::collections::BTreeMap;
@@ -70,7 +70,7 @@ pub fn persist_all_ratchet_sessions(snapshot_key_hex: &str) {
             }
             // Fresh random 96-bit nonce per write — never reuse.
             let mut nonce = [0u8; 12];
-            rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut nonce);
+            rand::fill(&mut nonce);
             if let Ok(ct) = core_crypto::crypto::encrypt_chacha20(&wk, &nonce, &snap, &[]) {
                 map.insert(
                     peer,
@@ -128,7 +128,7 @@ pub fn clear_ratchet_store() {
     let _ = std::fs::remove_file(store_tmp_path());
     let _ = std::fs::remove_file(store_bak_path());
     if let Ok(entry) = keyring::Entry::new("kyberpipe", KEYRING_RATCHET_WATERMARK) {
-        let _ = entry.delete_password();
+        let _ = entry.delete_credential();
     }
 }
 
@@ -147,56 +147,49 @@ pub fn remove_ratchet_session_for_peer(peer_id: &str) {
         return;
     }
     // 1) Snapshot store — atomic rewrite without the peer's entry.
-    if let Ok(data) = std::fs::read_to_string(store_path()) {
-        if let Ok(mut map) = serde_json::from_str::<BTreeMap<String, serde_json::Value>>(&data) {
-            if map.remove(peer_id).is_some() {
-                if let Ok(json) = serde_json::to_string_pretty(&map) {
-                    if store_path().exists() {
-                        let _ = std::fs::rename(store_path(), store_bak_path());
-                    }
-                    // Shared atomic-write discipline (audit P4-2): temp file →
-                    // fsync → rename, so an unpair can never truncate the
-                    // store of OTHER peers.
-                    let ok = crate::state::persist::atomic_write(&store_path(), json.as_bytes());
-                    if !ok {
-                        let _ = std::fs::rename(store_bak_path(), store_path());
-                    }
-                    let _ = std::fs::remove_file(store_tmp_path());
-                }
-            }
+    if let Ok(data) = std::fs::read_to_string(store_path())
+        && let Ok(mut map) = serde_json::from_str::<BTreeMap<String, serde_json::Value>>(&data)
+        && map.remove(peer_id).is_some()
+        && let Ok(json) = serde_json::to_string_pretty(&map)
+    {
+        if store_path().exists() {
+            let _ = std::fs::rename(store_path(), store_bak_path());
         }
+        // Shared atomic-write discipline (audit P4-2): temp file →
+        // fsync → rename, so an unpair can never truncate the
+        // store of OTHER peers.
+        let ok = crate::state::persist::atomic_write(&store_path(), json.as_bytes());
+        if !ok {
+            let _ = std::fs::rename(store_bak_path(), store_path());
+        }
+        let _ = std::fs::remove_file(store_tmp_path());
     }
     // 2) Watermark tiers — keyring first (tamper-evident source of truth),
     //    then the file fallback. Rewrite each with the peer's key removed; if
     //    the map is now empty, delete the tier outright.
     let remove_key =
         |obj: &mut serde_json::Map<String, serde_json::Value>| obj.remove(peer_id).is_some();
-    if let Ok(entry) = keyring::Entry::new("kyberpipe", KEYRING_RATCHET_WATERMARK) {
-        if let Ok(data) = entry.get_password() {
-            if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&data) {
-                if let Some(obj) = v.as_object_mut() {
-                    if remove_key(obj) {
-                        if obj.is_empty() {
-                            let _ = entry.delete_password();
-                        } else if let Ok(json) = serde_json::to_string(&v) {
-                            let _ = entry.set_password(&json);
-                        }
-                    }
-                }
-            }
+    if let Ok(entry) = keyring::Entry::new("kyberpipe", KEYRING_RATCHET_WATERMARK)
+        && let Ok(data) = entry.get_password()
+        && let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&data)
+        && let Some(obj) = v.as_object_mut()
+        && remove_key(obj)
+    {
+        if obj.is_empty() {
+            let _ = entry.delete_credential();
+        } else if let Ok(json) = serde_json::to_string(&v) {
+            let _ = entry.set_password(&json);
         }
     }
-    if let Ok(data) = std::fs::read_to_string(watermark_path()) {
-        if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&data) {
-            if let Some(obj) = v.as_object_mut() {
-                if remove_key(obj) {
-                    if obj.is_empty() {
-                        let _ = std::fs::remove_file(watermark_path());
-                    } else if let Ok(json) = serde_json::to_string(&v) {
-                        let _ = std::fs::write(watermark_path(), json);
-                    }
-                }
-            }
+    if let Ok(data) = std::fs::read_to_string(watermark_path())
+        && let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&data)
+        && let Some(obj) = v.as_object_mut()
+        && remove_key(obj)
+    {
+        if obj.is_empty() {
+            let _ = std::fs::remove_file(watermark_path());
+        } else if let Ok(json) = serde_json::to_string(&v) {
+            let _ = std::fs::write(watermark_path(), json);
         }
     }
 }
@@ -269,16 +262,16 @@ pub fn restore_all_ratchet_sessions(snapshot_key_hex: &str) -> usize {
             // the high-water mark and is accepted; any older (rolled-back)
             // snapshot — including one that is ahead in send but behind in
             // recv (the lexicographic blind spot) — is refused.
-            if let Some(wm) = snapshot_watermark(&snap) {
-                if let Some(high) = watermarks.get(&peer) {
-                    if is_rollback(&wm, high) {
-                        tracing::warn!(
-                            "[RatchetStore] Refusing rollback: snapshot for {peer} at {:?} regresses high-water mark {:?}",
-                            wm, high
-                        );
-                        continue;
-                    }
-                }
+            if let Some(wm) = snapshot_watermark(&snap)
+                && let Some(high) = watermarks.get(&peer)
+                && is_rollback(&wm, high)
+            {
+                tracing::warn!(
+                    "[RatchetStore] Refusing rollback: snapshot for {peer} at {:?} regresses high-water mark {:?}",
+                    wm,
+                    high
+                );
+                continue;
             }
             if core_crypto::ratchet_import_session(peer.clone(), snap).is_ok() {
                 restored += 1;

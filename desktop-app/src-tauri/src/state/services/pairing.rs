@@ -138,7 +138,7 @@ impl PairingService {
     /// with no nonce is rejected outright instead of bypassing the gate.
     pub fn issue_fresh_nonce(&self) -> String {
         let mut bytes = [0u8; 16];
-        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut bytes);
+        rand::fill(&mut bytes);
         let nonce = hex::encode(bytes);
         self.set_pending_pairing_nonce(nonce.clone());
         nonce

@@ -62,7 +62,11 @@ object DeepLinkHandler {
         }
 
         val warning = validatePayload(dataParam)
-        return Result(valid = true, data = dataParam, fromLink = true, warning = warning)
+        if (warning != null) {
+            Log.w("KyberpipeIntent", "Rejected deep link payload: $warning")
+            return Result(valid = false, warning = warning)
+        }
+        return Result(valid = true, data = dataParam, fromLink = true, warning = null)
     }
 
     private const val MAX_DECOMPRESSED_BYTES = 64 * 1024
@@ -92,11 +96,17 @@ object DeepLinkHandler {
             val json = JSONObject(jsonStr)
             val nonce = json.optString("pairing_nonce_hex", "")
             val certHash = json.optString("server_cert_hash", "")
+            val endpointId = json.optString("endpoint_id", "")
+            val relayUrl = json.optString("relay_url", "")
             when {
                 nonce.isEmpty() || !NONCE_RE.matches(nonce) ->
                     "The pairing link carries no valid QR pairing token — it may be a forged or stale link."
                 certHash.isEmpty() || !CERT_HASH_RE.matches(certHash) ->
                     "The pairing link carries no server certificate pin — the connection cannot be verified."
+                endpointId.isEmpty() || !endpointId.equals(certHash, ignoreCase = true) ->
+                    "The pairing link endpoint identity does not match its certificate pin."
+                relayUrl.isNotEmpty() && !org.kyberpipe.client.PairingManager.isValidRelayUrl(relayUrl) ->
+                    "The pairing link carries an invalid or insecure relay URL."
                 else -> null
             }
         } catch (t: Throwable) {

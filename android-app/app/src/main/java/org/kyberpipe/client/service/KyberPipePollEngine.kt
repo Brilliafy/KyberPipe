@@ -298,8 +298,23 @@ object KyberPipePollEngine {
                     backoffMs = (backoffMs * 2).coerceAtMost(MAX_BACKOFF_MS)
                     continue
                 }
+                val alwaysOn = currentSettings?.alwaysOnLowLatency == true
+                val powerManager = ctx.getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
+                val isInteractive = powerManager?.isInteractive ?: true
                 val isIdle = System.currentTimeMillis() - lastActivityTimestamp > IDLE_THRESHOLD_MS
-                val nextDelay = if (isIdle) POLL_INTERVAL_IDLE_MS else POLL_INTERVAL_ACTIVE_MS
+
+                if (!alwaysOn && (!isInteractive || isIdle)) {
+                    try {
+                        uniffi.core_crypto.meshPauseForDoze()
+                    } catch (_: Exception) {}
+                }
+
+                val nextDelay = when {
+                    alwaysOn -> POLL_INTERVAL_ACTIVE_MS
+                    !isInteractive -> 300_000L
+                    isIdle -> POLL_INTERVAL_IDLE_MS
+                    else -> POLL_INTERVAL_ACTIVE_MS
+                }
                 kotlinx.coroutines.withTimeoutOrNull(nextDelay) {
                     wakeChannel.receive()
                 }
@@ -326,9 +341,9 @@ object KyberPipePollEngine {
 
     private suspend fun pollOnce(context: Context) {
         val settings = currentSettings ?: SettingsManager(context)
-        val targetHostIp = settings.pairedHostIp
+        val targetEndpointId = settings.pairedEndpointId.ifEmpty { settings.pendingEndpointId }
         val peer = settings.peerRatchetIdentity
-        if (targetHostIp.isEmpty()) return
+        if (targetEndpointId.isEmpty()) return
         // Poll while paired OR while a pairing confirmation is pending
         // (two-phase commit, audit finding #6).
         if (!settings.isPaired && !settings.pendingPairingConfirmation) return
@@ -336,41 +351,27 @@ object KyberPipePollEngine {
         pollMutex.withLock {
             try {
                 // Audit finding F8: do NOT open a fresh QUIC connection every
-                // poll. Skip reconnecting when the peer is still registered in
-                // the Rust bridge AND the last connect succeeded within ~10s.
-                // Only reconnect when the peer dropped out or the last attempt
-                // failed. The peer key is the pinned server cert hash (what the
-                // bridge registers under when a pin is present — audit #8), with
-                // the ratchet identity as a fallback for pin-less states.
-                val peerKey = settings.serverCertPin.takeIf { it.isNotEmpty() }
-                    ?: settings.peerRatchetIdentity
+                // poll. Skip reconnecting when the peer EndpointId is still
+                // active in the bridge AND the last connect succeeded recently.
+                val peerKey = targetEndpointId
                 val registeredPeers = try {
                     uniffi.core_crypto.quicRegisteredPeers()
                 } catch (_: Exception) {
                     emptyList()
                 }
-                val peerRegistered = peerKey.isNotEmpty() && registeredPeers.contains(peerKey)
+                val peerRegistered = registeredPeers.contains(peerKey)
                 val recentlyConnected =
                     System.currentTimeMillis() - lastConnectSuccessAt < 10_000L
                 if (!peerRegistered || !recentlyConnected) {
-                    // Ensure the QUIC bridge is established (post-pairing presents
-                    // the per-install identity cert — audit finding #8).
-                    var connected = false
-                    try {
-                        connected = PairingManager.connectWithIdentity(
-                            targetHostIp, 9876.toUShort(), settings.serverCertPin, context
+                    val connected = try {
+                        PairingManager.connectMeshPeer(
+                            endpointId = targetEndpointId,
+                            relayUrl = settings.pairedRelayUrl.ifEmpty { settings.pendingRelayUrl.ifEmpty { null } },
+                            directAddrs = emptyList(),
+                            context = context,
                         )
                     } catch (_: Exception) {
-                        connected = false
-                    }
-                    if (!connected) {
-                        try {
-                            connected = uniffi.core_crypto.quicConnect(
-                                targetHostIp, 9876.toUShort(), settings.serverCertPin
-                            )
-                        } catch (_: Exception) {
-                            connected = false
-                        }
+                        false
                     }
                     if (connected) {
                         lastConnectSuccessAt = System.currentTimeMillis()
@@ -430,7 +431,7 @@ object KyberPipePollEngine {
                 // same peer (the SMS no longer loses to a mid-flight poll).
                 val resp = withPeerRoundTrip {
                     if (peerKey.isNotEmpty()) {
-                        uniffi.core_crypto.quicSendAndRecvTo(peerKey, 0x04.toUByte(), requestBody)
+                        PairingManager.sendOrRelayToPeer(context, peerKey, 0x04.toUByte(), requestBody)
                     } else {
                         uniffi.core_crypto.quicSendAndRecv(0x04.toUByte(), requestBody)
                     }

@@ -55,10 +55,10 @@ pub fn ratchet_generate_rekey_ack_binary_peek_impl(
             // chain gap makes every subsequent payload undecryptable (chain
             // burn / KDF-work DoS). Re-serve the cached TLV while the carrier
             // is unchanged: no re-encryption, no chain advancement.
-            if let Some((cached_seq, cached_tlv)) = &ratchet.peeked_ack_cache {
-                if *cached_seq == seq {
-                    return Ok(Some(cached_tlv.clone()));
-                }
+            if let Some((cached_seq, cached_tlv)) = &ratchet.peeked_ack_cache
+                && *cached_seq == seq
+            {
+                return Ok(Some(cached_tlv.clone()));
             }
             let ack = ratchet.generate_rekey_ack(seq)?;
             let bin = ack.to_binary()?;

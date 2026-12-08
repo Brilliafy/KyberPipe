@@ -104,7 +104,7 @@ pub fn load_pairing_keypair_from_keyring() -> Option<core_crypto::PqKeyPair> {
 /// Remove the persisted pairing keypair (unpair / self-destruct path).
 pub fn clear_pairing_keypair_from_keyring() {
     if let Ok(entry) = keyring::Entry::new("kyberpipe", KEYRING_PAIRING_KEYPAIR) {
-        let _ = entry.delete_password();
+        let _ = entry.delete_credential();
     }
 }
 
@@ -139,21 +139,19 @@ pub fn wipe_keyring_entries() {
         "beacon_signing_pk",
         "tor_onion_key",
         "server_tls_key",
+        "iroh_secret_key_hex",
         KEYRING_RATCHET_WATERMARK,
     ] {
         if let Ok(entry) = keyring::Entry::new("kyberpipe", key_name) {
-            let _ = entry.delete_password();
+            let _ = entry.delete_credential();
         }
     }
     if let Ok(entry) = keyring::Entry::new("kyberpipe-tofu", "server_cert_hash") {
-        let _ = entry.delete_password();
+        let _ = entry.delete_credential();
     }
-    // AUDIT F16 (follow-up): the legacy PLAINTEXT ML-DSA beacon key files
-    // (device_mldsa_*.bin under the app data dir) must not survive an explicit
-    // wipe either — deleting the keyring entries alone left the 0600 fallback
-    // files behind. Removing them here covers unpair AND panic self-destruct
-    // (both call this routine).
-    core_crypto::network::beacon::remove_legacy_beacon_key_files();
+    if let Some(dirs) = directories::ProjectDirs::from("io", "github", "KyberPipe") {
+        let _ = std::fs::remove_file(dirs.data_dir().join("iroh_secret_key.bin"));
+    }
     clear_pairing_keypair_from_keyring();
 }
 
@@ -169,7 +167,7 @@ pub fn snapshot_key_from_keyring() -> Option<String> {
     }
     // Generate a fresh 32-byte key on first use.
     let mut bytes = [0u8; 32];
-    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut bytes);
+    rand::fill(&mut bytes);
     let hex_key = hex::encode(bytes);
     if let Ok(entry) = keyring::Entry::new("kyberpipe", KEYRING_SNAPSHOT_KEY) {
         let _ = entry.set_password(&hex_key);
@@ -241,7 +239,7 @@ pub const SETTINGS_MEDIA_WRAP_MARKER: &str = "kpenc:v1:";
 pub fn encrypt_settings_media_field(snapshot_key_hex: &str, value: &str) -> Option<String> {
     let wk = settings_media_wrap_key(snapshot_key_hex)?;
     let mut nonce = [0u8; 12];
-    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut nonce);
+    rand::fill(&mut nonce);
     let ct = core_crypto::crypto::encrypt_chacha20(&wk, &nonce, value.as_bytes(), &[]).ok()?;
     Some(format!(
         "{SETTINGS_MEDIA_WRAP_MARKER}{}:{}",
@@ -269,7 +267,7 @@ pub fn decrypt_settings_media_field(snapshot_key_hex: &str, blob: &str) -> Optio
 pub fn encrypt_notifications_data(snapshot_key_hex: &str, data: &[u8]) -> Option<String> {
     let wk = notif_wrap_key(snapshot_key_hex)?;
     let mut nonce = [0u8; 12];
-    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut nonce);
+    rand::fill(&mut nonce);
     let ct = core_crypto::crypto::encrypt_chacha20(&wk, &nonce, data, &[]).ok()?;
     Some(format!("{}:{}", hex::encode(nonce), hex::encode(ct)))
 }

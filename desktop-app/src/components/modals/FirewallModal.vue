@@ -19,7 +19,7 @@ const emit = defineEmits<{
     <div class="flatpak-modal-card firewall-card">
       <h3>🛡️ Allow Android to connect?</h3>
       <p class="card-desc">
-        KyberPipe needs to open port <strong>9876/tcp</strong> on your firewall so your Android device can pair and sync with this desktop.
+        KyberPipe needs to open port <strong>9876/udp</strong> on your firewall so your Android device can pair and sync with this desktop.
       </p>
       <p class="card-subdesc">
         If you skip this, Android won't be able to discover or connect to this desktop over the local network.

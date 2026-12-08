@@ -206,18 +206,21 @@ fun FileManagerTab(
         }
     }
 
-    if (showAddDialog) {
-        showAddDialog = false
-        useScope.value = false
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val intent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION).apply {
-                data = Uri.parse("package:${context.packageName}")
+    LaunchedEffect(showAddDialog) {
+        if (showAddDialog) {
+            showAddDialog = false
+            useScope.value = false
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val intent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION).apply {
+                    data = Uri.parse("package:${context.packageName}")
+                }
+                context.startActivity(intent)
+            } else {
+                onPermissionRequest()
             }
-            context.startActivity(intent)
-        } else {
-            onPermissionRequest()
+            delay(1500)
+            refreshKey++
         }
-        MainScope().launch { delay(1500); refreshKey++ }
     }
 
     // Context menu dropdown

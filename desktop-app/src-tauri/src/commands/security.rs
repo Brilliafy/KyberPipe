@@ -42,7 +42,7 @@ const ALLOWED_TOKEN_ACTIONS: &[&str] = &[
     "open_local_file",
     "send_file_to_phone",
     "request_firewall_open",
-    "create_tor_onion",
+    "set_tor_shield_enabled",
     "execute_boa_script",
     // Audit finding #3: actions consumed by real commands but absent from the
     // old allowlist — each is a genuinely privileged operation that warrants a
@@ -80,7 +80,7 @@ pub(crate) const CONSUMED_TOKEN_ACTIONS: &[&str] = &[
     "open_local_file",
     "send_file_to_phone",
     "request_firewall_open",
-    "create_tor_onion",
+    "set_tor_shield_enabled",
     "execute_boa_script",
     "execute_fallback_script",
     "read_real_clipboard",
@@ -147,7 +147,7 @@ pub async fn request_privilege_token(action: String) -> Result<String, String> {
         ));
     }
     let mut token_bytes = [0u8; 16];
-    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut token_bytes);
+    rand::fill(&mut token_bytes);
     let token = hex::encode(token_bytes);
     let mut guard = PRIVILEGE_TOKENS.lock().unwrap_or_else(|e| e.into_inner());
     guard.retain(|(_, _, at)| at.elapsed() < TOKEN_TTL);
@@ -169,13 +169,10 @@ pub async fn request_privilege_token(action: String) -> Result<String, String> {
 /// GTK dialog is driven off the command thread (rfd spawns a dedicated thread;
 /// a blocking GTK dialog would need the main thread).
 async fn native_gesture_confirmed(action: &str) -> bool {
-    // Non-destructive app operations (clipboard synchronization and pairing negotiation)
-    // must not interrupt the user with recurring modal confirmation dialogs.
-    if action == "read_real_clipboard"
-        || action == "write_real_clipboard"
-        || action == "get_pairing_config"
-        || action == "get_pairing_nonce"
-    {
+    // Background pointer/key clipboard history polling must not pop up a modal
+    // dialog on every UI interaction, while pairing-secret disclosure and
+    // clipboard writes remain gated by native OS confirmation.
+    if action == "read_real_clipboard" {
         return true;
     }
 
@@ -192,11 +189,25 @@ async fn native_gesture_confirmed(action: &str) -> bool {
     )
 }
 
+fn constant_time_str_eq(a: &str, b: &str) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut acc = 0u8;
+    for (x, y) in a.bytes().zip(b.bytes()) {
+        acc |= x ^ y;
+    }
+    acc == 0
+}
+
 /// Consume a token. Returns true exactly once per issued token.
 pub(crate) fn consume_privilege_token(action: &str, token: &str) -> bool {
     let mut guard = PRIVILEGE_TOKENS.lock().unwrap_or_else(|e| e.into_inner());
     guard.retain(|(_, _, at)| at.elapsed() < TOKEN_TTL);
-    if let Some(pos) = guard.iter().position(|(a, t, _)| a == action && t == token) {
+    if let Some(pos) = guard
+        .iter()
+        .position(|(a, t, _)| a == action && constant_time_str_eq(t, token))
+    {
         guard.remove(pos);
         true
     } else {
@@ -380,6 +391,7 @@ pub fn trigger_panic_self_destruct(
     // AUDIT F16: tear down any running tor daemon so no onion service with a
     // QR-embedded client-auth credential survives a self-destruct.
     state.stop_tor();
+    crate::commands::stop_mdns_internal(&state);
     state.save_settings();
 
     // Wipe OS keyring entries — the SHARED routine (AUDIT F12) so the unpair
@@ -394,8 +406,8 @@ pub fn trigger_panic_self_destruct(
     // key, the persisted pairing keypair, and the Tor onion key are long-term
     // identities that must not survive either.)
     crate::ratchet_store::wipe_keyring_entries();
-    // Invalidate the in-memory trusted pin too.
-    core_crypto::network::tls_config::store_tofu_cert_hash(String::new());
+    // Invalidate all in-memory allowed peer EndpointIds too.
+    core_crypto::quic_app::clear_allowed_peer_ids();
 
     // Destroy the desktop session key handle AND every other live handle — the
     // old path only destroyed DESKTOP_SESSION_KEY_HANDLE, leaving the key bytes
@@ -472,7 +484,8 @@ mod token_allowlist_tests {
         allowed.sort_unstable();
         consumed.sort_unstable();
         assert_eq!(
-            allowed, consumed,
+            allowed,
+            consumed,
             "every consumed token action must be allowlisted and vice versa (audit finding #3)\n\n{}",
             {
                 let a: std::collections::HashSet<&str> =

@@ -1,8 +1,8 @@
 use std::io::{self, Write};
 
+use jni::EnvUnowned;
 use jni::objects::{JByteArray, JClass};
 use jni::sys::{jint, jstring};
-use jni::JNIEnv;
 
 fn debug(msg: &str) {
     let _ = writeln!(&mut io::stderr(), "[qr_scanner] {msg}");
@@ -78,10 +78,10 @@ fn try_decode(luma: &[u8], w: usize, h: usize) -> Option<String> {
     None
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[allow(non_snake_case)]
 pub extern "system" fn Java_org_kyberpipe_client_QrNative_decodeQrCode<'local>(
-    env: JNIEnv<'local>,
+    mut unowned_env: EnvUnowned<'local>,
     _class: JClass<'local>,
     y_bytes: JByteArray<'local>,
     width: jint,
@@ -94,144 +94,147 @@ pub extern "system" fn Java_org_kyberpipe_client_QrNative_decodeQrCode<'local>(
     // `catch_unwind` is the containment mechanism — a panic inside the decoder
     // is converted to a null return instead of aborting the process. The
     // caller (QrCodeScannerView) treats null as "no code detected".
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let w = width as usize;
-        let h = height as usize;
-        let stride = if stride <= 0 { w } else { stride as usize };
+    let outcome = unowned_env.with_env(|env| -> jni::errors::Result<jstring> {
+        let inner = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let w = width as usize;
+            let h = height as usize;
+            let stride = if stride <= 0 { w } else { stride as usize };
 
-        // AUDIT #2 (follow-up, LOW): the dimensions come from the untrusted
-        // JNI boundary. A panic from OOB indexing is contained by catch_unwind,
-        // but a huge allocation (e.g. 46341x46341 ~ 2 GiB) triggers an
-        // ALLOCATION failure which is NOT unwindable — it ABORTS the whole
-        // app (memory-pressure DoS). Validate every dimension against
-        // stride/overflow/cap and the actual buffer length BEFORE any
-        // allocation or indexing.
-        if w == 0 || h == 0 {
-            debug("decodeQrCode: zero dimensions");
-            return None;
-        }
-        if stride < w {
-            debug("decodeQrCode: stride < width");
-            return None;
-        }
-        // Overflow check + per-frame pixel cap (4 MP). Keeps every rotation
-        // allocation bounded regardless of caller-supplied dimensions.
-        let pixels = match w.checked_mul(h) {
-            Some(p) if p <= 4_000_000 => p,
-            _ => {
-                debug("decodeQrCode: dimension overflow / over 4 MP cap");
+            // AUDIT #2 (follow-up, LOW): the dimensions come from the untrusted
+            // JNI boundary. A panic from OOB indexing is contained by catch_unwind,
+            // but a huge allocation (e.g. 46341x46341 ~ 2 GiB) triggers an
+            // ALLOCATION failure which is NOT unwindable — it ABORTS the whole
+            // app (memory-pressure DoS). Validate every dimension against
+            // stride/overflow/cap and the actual buffer length BEFORE any
+            // allocation or indexing.
+            if w == 0 || h == 0 {
+                debug("decodeQrCode: zero dimensions");
                 return None;
             }
-        };
-
-        debug(&format!(
-            "decodeQrCode: {}x{} stride={} rot={}",
-            w, h, stride, rotation
-        ));
-
-        let bytes = match env.convert_byte_array(&y_bytes) {
-            Ok(b) => b,
-            Err(_) => {
-                debug("convert_byte_array FAILED");
+            if stride < w {
+                debug("decodeQrCode: stride < width");
                 return None;
             }
-        };
-
-        debug(&format!("y_bytes len={}", bytes.len()));
-
-        // The framed buffer must actually be large enough for every row
-        // (`stride*(h-1) + w`, overflow-checked). Else the row extraction below
-        // silently drops rows — a sign the caller passed inconsistent dims.
-        let needed = stride
-            .checked_mul(h.saturating_sub(1))
-            .and_then(|n| n.checked_add(w));
-        match needed {
-            Some(n) if n <= bytes.len() => {}
-            _ => {
-                debug("decodeQrCode: y_bytes too small for stride+width");
-                return None;
-            }
-        }
-
-        // strip stride padding
-        let luma: Vec<u8> = if stride == w {
-            bytes
-        } else {
-            let mut clean = Vec::with_capacity(pixels);
-            for row in 0..h {
-                let start = row * stride;
-                if start + w <= bytes.len() {
-                    clean.extend_from_slice(&bytes[start..start + w]);
+            // Overflow check + per-frame pixel cap (4 MP). Keeps every rotation
+            // allocation bounded regardless of caller-supplied dimensions.
+            let pixels = match w.checked_mul(h) {
+                Some(p) if p <= 4_000_000 => p,
+                _ => {
+                    debug("decodeQrCode: dimension overflow / over 4 MP cap");
+                    return None;
                 }
-            }
-            clean
-        };
-
-        // AUDIT F11 (LOW): decode the UNROTATED frame FIRST — the common case
-        // is a single decode of the buffer the JNI layer already handed over
-        // (ZERO full-frame copies). Only on failure are the rotations
-        // attempted, and all of them share ONE scratch buffer (a single
-        // full-frame allocation instead of up to four per camera frame). The
-        // camera's rotation hint only reorders the FALLBACK attempts so a
-        // genuinely-rotated frame is found right after the first (failed)
-        // unrotated decode.
-        let mut result = try_decode(&luma, w, h);
-        if result.is_none() {
-            let mut scratch = vec![0u8; pixels];
-            type RotFn = fn(&[u8], usize, usize, &mut [u8]);
-            // (rotation function, output width, output height)
-            let order: [(RotFn, usize, usize); 3] = match rotation {
-                90 => [
-                    (rotate_90_into, h, w),
-                    (rotate_180_into, w, h),
-                    (rotate_270_into, h, w),
-                ],
-                180 => [
-                    (rotate_180_into, w, h),
-                    (rotate_90_into, h, w),
-                    (rotate_270_into, h, w),
-                ],
-                270 => [
-                    (rotate_270_into, h, w),
-                    (rotate_90_into, h, w),
-                    (rotate_180_into, w, h),
-                ],
-                _ => [
-                    (rotate_90_into, h, w),
-                    (rotate_180_into, w, h),
-                    (rotate_270_into, h, w),
-                ],
             };
-            for (rot, ow, oh) in order {
-                rot(&luma, w, h, &mut scratch);
-                result = try_decode(&scratch, ow, oh);
-                if result.is_some() {
-                    break;
+
+            debug(&format!(
+                "decodeQrCode: {}x{} stride={} rot={}",
+                w, h, stride, rotation
+            ));
+
+            let bytes = match env.convert_byte_array(&y_bytes) {
+                Ok(b) => b,
+                Err(_) => {
+                    debug("convert_byte_array FAILED");
+                    return None;
+                }
+            };
+
+            debug(&format!("y_bytes len={}", bytes.len()));
+
+            // The framed buffer must actually be large enough for every row
+            // (`stride*(h-1) + w`, overflow-checked). Else the row extraction below
+            // silently drops rows — a sign the caller passed inconsistent dims.
+            let needed = stride
+                .checked_mul(h.saturating_sub(1))
+                .and_then(|n| n.checked_add(w));
+            match needed {
+                Some(n) if n <= bytes.len() => {}
+                _ => {
+                    debug("decodeQrCode: y_bytes too small for stride+width");
+                    return None;
                 }
             }
-        }
 
-        match result {
-            Some(text) => match env.new_string(&text) {
-                Ok(s) => Some(s.into_raw()),
-                Err(_) => {
-                    debug("new_string FAILED");
+            // strip stride padding
+            let luma: Vec<u8> = if stride == w {
+                bytes
+            } else {
+                let mut clean = Vec::with_capacity(pixels);
+                for row in 0..h {
+                    let start = row * stride;
+                    if start + w <= bytes.len() {
+                        clean.extend_from_slice(&bytes[start..start + w]);
+                    }
+                }
+                clean
+            };
+
+            // AUDIT F11 (LOW): decode the UNROTATED frame FIRST — the common case
+            // is a single decode of the buffer the JNI layer already handed over
+            // (ZERO full-frame copies). Only on failure are the rotations
+            // attempted, and all of them share ONE scratch buffer (a single
+            // full-frame allocation instead of up to four per camera frame). The
+            // camera's rotation hint only reorders the FALLBACK attempts so a
+            // genuinely-rotated frame is found right after the first (failed)
+            // unrotated decode.
+            let mut result = try_decode(&luma, w, h);
+            if result.is_none() {
+                let mut scratch = vec![0u8; pixels];
+                type RotFn = fn(&[u8], usize, usize, &mut [u8]);
+                // (rotation function, output width, output height)
+                let order: [(RotFn, usize, usize); 3] = match rotation {
+                    90 => [
+                        (rotate_90_into, h, w),
+                        (rotate_180_into, w, h),
+                        (rotate_270_into, h, w),
+                    ],
+                    180 => [
+                        (rotate_180_into, w, h),
+                        (rotate_90_into, h, w),
+                        (rotate_270_into, h, w),
+                    ],
+                    270 => [
+                        (rotate_270_into, h, w),
+                        (rotate_90_into, h, w),
+                        (rotate_180_into, w, h),
+                    ],
+                    _ => [
+                        (rotate_90_into, h, w),
+                        (rotate_180_into, w, h),
+                        (rotate_270_into, h, w),
+                    ],
+                };
+                for (rot, ow, oh) in order {
+                    rot(&luma, w, h, &mut scratch);
+                    result = try_decode(&scratch, ow, oh);
+                    if result.is_some() {
+                        break;
+                    }
+                }
+            }
+
+            match result {
+                Some(text) => match env.new_string(&text) {
+                    Ok(s) => Some(s.into_raw()),
+                    Err(_) => {
+                        debug("new_string FAILED");
+                        None
+                    }
+                },
+                None => {
+                    debug("all attempts failed");
                     None
                 }
-            },
-            None => {
-                debug("all attempts failed");
-                None
             }
-        }
-    }));
-    match outcome {
-        Ok(Some(raw)) => raw,
-        _ => {
-            debug("QR decode contained by panic catch_unwind — returning null");
-            std::ptr::null_mut()
-        }
-    }
+        }));
+        Ok(match inner {
+            Ok(Some(raw)) => raw,
+            _ => {
+                debug("QR decode contained by panic catch_unwind — returning null");
+                std::ptr::null_mut()
+            }
+        })
+    });
+    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
 
 #[cfg(test)]

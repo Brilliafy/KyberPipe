@@ -113,11 +113,7 @@ fn clipboard_pool_tx() -> Option<std::sync::mpsc::SyncSender<ClipboardJob>> {
                     }
                 })
                 .is_ok();
-            if spawned {
-                Some(tx)
-            } else {
-                None
-            }
+            if spawned { Some(tx) } else { None }
         });
     POOL.clone()
 }
@@ -162,24 +158,20 @@ pub fn read_real_clipboard(token: String) -> Result<String, String> {
 /// Check if the current Wayland/X11 clipboard has password-manager sensitive hints
 /// (e.g. KeePassXC, 1Password, Bitwarden, KDE Klipper secret flag).
 pub fn is_clipboard_marked_sensitive() -> bool {
-    if std::env::var("WAYLAND_DISPLAY").is_ok() {
-        if let Ok(output) = std::process::Command::new("wl-paste")
-            .arg("-l")
-            .output()
-        {
-            if output.status.success() {
-                let targets = String::from_utf8_lossy(&output.stdout);
-                for line in targets.lines() {
-                    let trimmed = line.trim();
-                    if trimmed == "x-kde-passwordManagerHint"
-                        || trimmed.starts_with("application/x-keepassxc")
-                        || trimmed.starts_with("application/x-1password")
-                        || trimmed.starts_with("application/x-bitwarden")
-                        || trimmed == "application/x-secret"
-                    {
-                        return true;
-                    }
-                }
+    if std::env::var("WAYLAND_DISPLAY").is_ok()
+        && let Ok(output) = std::process::Command::new("wl-paste").arg("-l").output()
+        && output.status.success()
+    {
+        let targets = String::from_utf8_lossy(&output.stdout);
+        for line in targets.lines() {
+            let trimmed = line.trim();
+            if trimmed == "x-kde-passwordManagerHint"
+                || trimmed.starts_with("application/x-keepassxc")
+                || trimmed.starts_with("application/x-1password")
+                || trimmed.starts_with("application/x-bitwarden")
+                || trimmed == "application/x-secret"
+            {
+                return true;
             }
         }
     }
@@ -200,10 +192,9 @@ pub fn read_real_clipboard_internal() -> Result<String, String> {
         // the poll handler.
         if let Some(Ok(text)) = with_timeout(std::time::Duration::from_secs(3), || {
             arboard::Clipboard::new().and_then(|mut c| c.get_text())
-        }) {
-            if !text.is_empty() {
-                return Ok(text);
-            }
+        }) && !text.is_empty()
+        {
+            return Ok(text);
         }
     }
     // Fallbacks (bounded subprocesses).
@@ -295,10 +286,10 @@ pub fn read_clipboard_fallback() -> Result<String, String> {
         ],
         vec!["xsel".to_string(), "-o".to_string(), "-b".to_string()],
     ] {
-        if let Some(text) = run(candidate) {
-            if !text.trim().is_empty() {
-                return Ok(text);
-            }
+        if let Some(text) = run(candidate)
+            && !text.trim().is_empty()
+        {
+            return Ok(text);
         }
     }
     read_copyq_clipboard()

@@ -28,10 +28,10 @@ pub(crate) fn atomic_write(path: &std::path::Path, data: &[u8]) -> bool {
     if write_ok && std::fs::rename(&tmp, path).is_ok() {
         // fsync the containing directory so the rename itself is durable
         // (best-effort; not supported on every platform/filesystem).
-        if let Some(dir) = path.parent() {
-            if let Ok(d) = std::fs::File::open(dir) {
-                let _ = d.sync_all();
-            }
+        if let Some(dir) = path.parent()
+            && let Ok(d) = std::fs::File::open(dir)
+        {
+            let _ = d.sync_all();
         }
         return true;
     }
@@ -169,10 +169,10 @@ pub fn shutdown_persist_for_tests() {
         if let Some(cv) = PERSIST_CONDVAR.get() {
             cv.notify_all();
         }
-        if let Ok(mut h) = handle.lock() {
-            if let Some(handle) = h.take() {
-                let _ = handle.join();
-            }
+        if let Ok(mut h) = handle.lock()
+            && let Some(handle) = h.take()
+        {
+            let _ = handle.join();
         }
     } else {
         // The writer was never created — nothing to stop, but record the

@@ -27,19 +27,14 @@ const selectedMethod = ref("");
 const hoveredOption = ref<string | null>(null);
 
 const localMethods = [
-  { id: "mdns", label: "mDNS Zeroconf", icon: "🔍", desc: "Auto-discovery on local network. QR contains PQC key." },
-  { id: "manual_ip", label: "Manual IP / DDNS", icon: "🌐", desc: "Enter IP or hostname manually. SAS verification." }
+  { id: "mdns", label: "LAN + On-Demand mDNS", icon: "🔍", desc: "Emits rotating 5-min HMAC-SHA256 LAN discovery token while QR is open." },
+  { id: "direct", label: "Key-Addressed QUIC (Local & NAT)", icon: "⚡", desc: "Zero-config iroh EndpointId direct hole-punch or encrypted relay." }
 ];
 
 const externalMethods: Array<{ id: string; label: string; icon: string; desc: string; unavailable?: boolean }> = [
-  { id: "wormhole", label: "Magic Wormhole", icon: "🐛", desc: "Relay-based WAN pairing. 3-word code + PQC key in QR.", unavailable: true },
-  { id: "tor", label: "Tor Onion (arti)", icon: "🧅", desc: "Ephemeral .onion service. Zero-trust, no MITM." }
+  { id: "iroh_relay", label: "Encrypted iroh-relay / Tor Shield", icon: "🛡️", desc: "Key-addressed relay traversal with Noise XXhfs/IKhfs end-to-end encryption." }
 ];
 
-// Honest "unavailable" notice (audit finding KYP-2026-02, F6): the backend
-// no longer provides generate_wormhole_code (typed FeatureUnavailable), so the
-// option is disabled and selecting it surfaces the real state instead of
-// pretending success.
 const externalNotice = ref("");
 
 const handleLocalSelect = (method: string) => {
@@ -179,10 +174,10 @@ const handleExternalSelect = (method: string) => {
           >
             <div class="choice-icon">🏠</div>
             <h4>Pair Locally</h4>
-            <p>Same network. Fast, low latency.</p>
+            <p>Same network. Zero-config LAN or on-demand mDNS.</p>
             <div class="choice-methods">
-              <span>mDNS</span>
-              <span>Manual IP</span>
+              <span>iroh QUIC</span>
+              <span>mDNS HMAC</span>
             </div>
           </div>
           <div
@@ -193,11 +188,11 @@ const handleExternalSelect = (method: string) => {
             @click="showExternalOptions = true"
           >
             <div class="choice-icon">🌍</div>
-            <h4>Pair Externally</h4>
-            <p>Over the internet. WAN / relay.</p>
+            <h4>Pair Over Internet</h4>
+            <p>NAT hole-punching, relay, or Tor Metadata Shield.</p>
             <div class="choice-methods">
-              <span>Magic Wormhole</span>
-              <span>Tor Onion</span>
+              <span>iroh-relay</span>
+              <span>Tor Shield</span>
             </div>
           </div>
         </div>

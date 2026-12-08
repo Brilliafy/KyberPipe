@@ -45,7 +45,7 @@ pub fn run_fallback_subprocess(script_path: &str, lux: f64) -> ScriptExecutionRe
                 success: false,
                 output: e,
                 logs: vec![],
-            }
+            };
         }
     };
     let scripts_dir = directories::ProjectDirs::from("io", "github", "KyberPipe")
@@ -66,7 +66,7 @@ pub fn run_fallback_subprocess(script_path: &str, lux: f64) -> ScriptExecutionRe
                 success: false,
                 output: format!("No exe: {e}"),
                 logs: vec![],
-            }
+            };
         }
     };
     let input = serde_json::json!({"script": std::fs::read_to_string(&full_path).unwrap_or_default(), "lux": lux, "feed": ""});

@@ -5,8 +5,8 @@
 
 use crate::error::KyberError;
 use crate::{
-    crypto, ensure_panic_hook_installed, ffi, network, system_net, PairingConfig,
-    PathChallengeResult,
+    PairingConfig, PathChallengeResult, crypto, ensure_panic_hook_installed, ffi, network,
+    system_net,
 };
 
 // ── SAS & Pairing ──
@@ -25,31 +25,41 @@ pub fn generate_sas_code(
 #[uniffi::export]
 pub fn generate_pairing_config(
     host_pk_hex: String,
-    wireguard_pk_hex: String,
+    host_x25519_pk_hex: String,
+    endpoint_id: String,
+    relay_url: String,
+    include_direct_ip: bool,
 ) -> Result<PairingConfig, KyberError> {
     ensure_panic_hook_installed();
     let host_pk = hex::decode(&host_pk_hex)
-        .map_err(|e| KyberError::CryptoError(format!("Invalid host PK hex: {e}")))?;
-    let wg_pk = hex::decode(&wireguard_pk_hex)
-        .map_err(|e| KyberError::CryptoError(format!("Invalid WireGuard PK hex: {e}")))?;
-    let local_ip = system_net::get_system_local_ip();
-    // Fresh out-of-band QR nonce. The phone must echo this in its pairing
-    // payload so the server can reject blind races from arbitrary LAN peers
-    // (audit finding #20 — pairing-slot hijack/DoS).
+        .map_err(|e| KyberError::CryptoError(format!("Invalid host ML-KEM PK hex: {e}")))?;
+    let host_x25519_pk = hex::decode(&host_x25519_pk_hex)
+        .map_err(|e| KyberError::CryptoError(format!("Invalid host X25519 PK hex: {e}")))?;
+    if host_x25519_pk.len() != 32 {
+        return Err(KyberError::InvalidKeyLength {
+            expected: 32,
+            got: host_x25519_pk.len() as u64,
+        });
+    }
+    let local_ip = if include_direct_ip {
+        system_net::get_system_local_ip()
+    } else {
+        String::new()
+    };
     let mut nonce = [0u8; 16];
-    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut nonce);
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut nonce)
+        .map_err(|_| KyberError::CryptoError("CSPRNG failure".into()))?;
     Ok(PairingConfig {
         host_identity_pk_hex: hex::encode(&host_pk),
+        host_x25519_pk_hex: hex::encode(&host_x25519_pk),
+        endpoint_id: endpoint_id.trim().to_string(),
+        relay_url: relay_url.trim().to_string(),
         local_ip,
-        // Wi-Fi Direct (P2P) was removed from the product (audit finding #1:
-        // the group was never actually WPA2-secured and the Android join path
-        // was a dead stub). The fields remain in the FFI record only to keep
-        // the binding surface stable; they are always empty now and no
-        // consumer reads them.
-        wifi_direct_mac: String::new(),
-        p2p_ip: String::new(),
-        wireguard_pk_hex: hex::encode(&wg_pk),
-        stun_endpoint: String::new(),
+        direct_port: if include_direct_ip {
+            network::DEFAULT_KYBERPIPE_PORT
+        } else {
+            0
+        },
         pairing_nonce_hex: hex::encode(nonce),
     })
 }

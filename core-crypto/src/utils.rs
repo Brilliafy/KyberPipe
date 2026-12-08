@@ -26,7 +26,7 @@ pub fn hash_clipboard_text(text: &str) -> String {
 /// Generate jittered dummy cover traffic heartbeat payload
 pub fn generate_cover_traffic_packet() -> Vec<u8> {
     let mut dummy = vec![0u8; 256];
-    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut dummy);
+    let _ = aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut dummy);
     dummy
 }
 

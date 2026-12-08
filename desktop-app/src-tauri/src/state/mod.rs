@@ -317,19 +317,12 @@ impl AppState {
         }
         self.pairing
             .restore_identity(&cert_hash, &peer_id, &peer_x25519, &peer_map);
-        for (cert, pid) in &peer_map {
-            self.pairing.register_peer_cert_mapping(pid, cert);
-        }
-        // Rebuild the TLS allowlist exactly as `perform_sas_confirmation` does:
-        // the first paired device is the seed pin, every map entry is admitted.
-        core_crypto::quic_app::set_pinned_client_cert(cert_hash.clone());
-        core_crypto::quic_app::register_allowed_client_cert(cert_hash.clone());
-        for cert in peer_map.keys() {
-            core_crypto::quic_app::register_allowed_client_cert(cert.clone());
+        core_crypto::quic_app::register_allowed_peer_id(cert_hash.clone());
+        for eid in peer_map.keys() {
+            core_crypto::quic_app::register_allowed_peer_id(eid.clone());
         }
         self.add_log(
-            "[Pairing] Restored paired identity + mTLS allowlist from settings (audit F1)"
-                .to_string(),
+            "[Pairing] Restored paired EndpointId allowlist from settings (audit F1)".to_string(),
         );
     }
 
@@ -394,24 +387,10 @@ impl AppState {
         self.network.set_connection(status, method, color);
     }
 
-    #[allow(dead_code)] // network delegate
-    pub fn take_tor_child(&self) -> Option<std::process::Child> {
-        self.network.take_tor_child()
-    }
-
-    /// Stop and reap any running tor daemon (audit F16). Called on unpair /
-    /// self-destruct so a tor daemon with a QR-embedded client-auth credential
-    /// does not outlive the pairing it was created for.
+    /// Stop any running embedded Arti Tor Metadata Shield proxy.
     pub fn stop_tor(&self) {
-        if let Some(mut child) = self.network.take_tor_child() {
-            let _ = child.kill();
-            let _ = child.wait();
-            self.add_log("[Tor] Stopped tor daemon (audit F16)".to_string());
-        }
-    }
-
-    pub fn set_tor_child(&self, child: std::process::Child) {
-        self.network.set_tor_child(child);
+        core_crypto::network_api::tor_shield_stop();
+        self.add_log("[Tor Shield] Stopped embedded Arti proxy".to_string());
     }
 
     pub fn merge_mesh_crdt(&self, incoming: core_crypto::crypto::LwwRegisterCRDT<String>) -> bool {

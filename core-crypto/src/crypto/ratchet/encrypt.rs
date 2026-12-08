@@ -1,9 +1,8 @@
 use super::super::{
-    encapsulate_hybrid, encrypt_chacha20, generate_hybrid_keypair, generate_nonce_from_seq,
-    KyberError,
+    KyberError, encapsulate_hybrid, encrypt_aead, generate_hybrid_keypair, generate_nonce_from_seq,
 };
-use super::policy::{carrier_effective_age, now_unix_secs, REKEY_RETRY_TTL_SECS};
-use super::state::{build_rekey_aad, DoubleRatchetState, RekeyCarrier};
+use super::policy::{REKEY_RETRY_TTL_SECS, carrier_effective_age, now_unix_secs};
+use super::state::{DoubleRatchetState, RekeyCarrier, build_rekey_aad};
 use super::tlv::RatchetEncryptedMessage;
 use hkdf::Hkdf;
 use sha2::Sha256;
@@ -243,7 +242,7 @@ impl DoubleRatchetState {
         hk.expand(b"kyberpipe-next-chain", &mut self.send.key)
             .map_err(|e| KyberError::CryptoError(e.to_string()))?;
 
-        let ciphertext = encrypt_chacha20(&msg_key, &nonce, plaintext, &aad)?;
+        let ciphertext = encrypt_aead(self.aead_alg, &msg_key, &nonce, plaintext, &aad)?;
 
         self.assert_confirm_queue_invariant();
 

@@ -166,14 +166,14 @@ pub fn run() {
     // on every mount rotated the identity and silently invalidated in-flight
     // pairing QRs. Only when no keypair is persisted (first run) does the
     // renderer generate a fresh one via generate_keypair.
-    if state.get_keypair().is_none() {
-        if let Some(pair) = ratchet_store::load_pairing_keypair_from_keyring() {
-            state.set_keypair(Some(pair));
-            state.add_log(
-                "[PQC] Restored persisted pairing keypair from OS keyring (stable identity)"
-                    .to_string(),
-            );
-        }
+    if state.get_keypair().is_none()
+        && let Some(pair) = ratchet_store::load_pairing_keypair_from_keyring()
+    {
+        state.set_keypair(Some(pair));
+        state.add_log(
+            "[PQC] Restored persisted pairing keypair from OS keyring (stable identity)"
+                .to_string(),
+        );
     }
 
     // Issue the mandatory QR pairing nonce at app start (audit finding #20):
@@ -211,32 +211,29 @@ pub fn run() {
     // `perform_sas_confirmation`, so after ANY restart it silently dropped to
     // 0 and every session-key decrypt path returned None (a write-only keyring
     // entry, dead weight, and a trap for any future session_key_* user).
-    if crate::handlers::DESKTOP_SESSION_KEY_HANDLE.load(std::sync::atomic::Ordering::Acquire) == 0 {
-        if let Some(session_key_hex) = ratchet_store::session_key_from_keyring() {
-            if let Ok(sk) = hex::decode(&session_key_hex) {
-                if !sk.is_empty() {
-                    match core_crypto::session_key_create(sk) {
-                        Ok(h) if h != 0 => {
-                            crate::handlers::DESKTOP_SESSION_KEY_HANDLE
-                                .store(h, std::sync::atomic::Ordering::Release);
-                            state.add_log(
-                                "[Session] Restored desktop session-key handle from keyring"
-                                    .to_string(),
-                            );
-                        }
-                        Ok(_) => {
-                            state.add_log(
-                                "[Session] Keyring session key produced reserved handle 0 — ignoring"
-                                    .to_string(),
-                            );
-                        }
-                        Err(e) => {
-                            state.add_log(format!(
-                                "[Session] Failed to restore session-key handle from keyring: {e}"
-                            ));
-                        }
-                    }
-                }
+    if crate::handlers::DESKTOP_SESSION_KEY_HANDLE.load(std::sync::atomic::Ordering::Acquire) == 0
+        && let Some(session_key_hex) = ratchet_store::session_key_from_keyring()
+        && let Ok(sk) = hex::decode(&session_key_hex)
+        && !sk.is_empty()
+    {
+        match core_crypto::session_key_create(sk) {
+            Ok(h) if h != 0 => {
+                crate::handlers::DESKTOP_SESSION_KEY_HANDLE
+                    .store(h, std::sync::atomic::Ordering::Release);
+                state.add_log(
+                    "[Session] Restored desktop session-key handle from keyring".to_string(),
+                );
+            }
+            Ok(_) => {
+                state.add_log(
+                    "[Session] Keyring session key produced reserved handle 0 — ignoring"
+                        .to_string(),
+                );
+            }
+            Err(e) => {
+                state.add_log(format!(
+                    "[Session] Failed to restore session-key handle from keyring: {e}"
+                ));
             }
         }
     }
@@ -264,8 +261,10 @@ pub fn run() {
             crate::mpris::start_mpris_service(state_clone.clone());
 
             // Setup System Tray
-            let quit_i = tauri::menu::MenuItem::with_id(app, "quit", "Quit KyberPipe", true, None::<&str>)?;
-            let show_i = tauri::menu::MenuItem::with_id(app, "show", "Open KyberPipe", true, None::<&str>)?;
+            let quit_i =
+                tauri::menu::MenuItem::with_id(app, "quit", "Quit KyberPipe", true, None::<&str>)?;
+            let show_i =
+                tauri::menu::MenuItem::with_id(app, "show", "Open KyberPipe", true, None::<&str>)?;
             let menu = tauri::menu::Menu::with_items(app, &[&show_i, &quit_i])?;
 
             let mut builder = tauri::tray::TrayIconBuilder::new()
@@ -288,7 +287,8 @@ pub fn run() {
                         button: tauri::tray::MouseButton::Left,
                         button_state: tauri::tray::MouseButtonState::Up,
                         ..
-                    } = event {
+                    } = event
+                    {
                         let app = tray.app_handle();
                         if let Some(window) = app.get_webview_window("main") {
                             let _ = window.show();
@@ -319,6 +319,8 @@ pub fn run() {
             get_system_info,
             get_connection_status,
             get_connection_status_full,
+            get_mesh_node_status,
+            get_tor_shield_status,
             get_app_logs,
             get_latest_crash_log,
             get_pairing_status,
@@ -348,12 +350,10 @@ pub fn run() {
             toggle_flight_recorder,
             init_sentry_desktop_telemetry,
             merge_mesh_crdt_state,
-            perform_stun_hole_punch,
-            evaluate_connection_status,
             generate_sas_pairing_code,
             write_real_clipboard,
-            register_mdns_service,
-            get_beacon_signing_key,
+            start_ondemand_mdns_discovery,
+            stop_ondemand_mdns_discovery,
             confirm_pairing_sas,
             toggle_neural_anomaly_engine,
             // Tier 2: privileged/destructive — EVERY command first calls
@@ -378,7 +378,7 @@ pub fn run() {
             // allowlisted (opener:default was dropped from the capability).
             open_external_url,
             request_firewall_open,
-            create_tor_onion,
+            set_tor_shield_enabled,
             execute_boa_script,
             execute_fallback_script,
             generate_shamir_recovery_shares,

@@ -32,22 +32,22 @@ pub fn generate_sas_code(
         .map_err(|e| KyberError::CryptoError(e.to_string()))?;
 
     let charset = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // 32 chars (no I, O, 0, 1)
-                                                       // Audit finding F17: extract exactly `CODE_LEN` contiguous 5-bit windows
-                                                       // from the big-endian OKM bit stream (MSB-first), never fewer, never more.
-                                                       // The previous implementation had a second loop that subtracted 5 from
-                                                       // `bits_in_accum` while it was still 1–4 bits and then shifted `accum` by
-                                                       // the resulting NEGATIVE amount — a shift-overflow panic in debug builds
-                                                       // and masked/garbage index arithmetic in release. It was unreachable only
-                                                       // because 7 bytes * 8 = 56 bits happened to exhaust the code length before
-                                                       // the remainder hit 1–4 bits; ANY future change to the byte count, charset
-                                                       // size, or code length would activate it.
-                                                       //
-                                                       // The rolling window below is the original algorithm minus the bug: `accum`
-                                                       // is a shift register whose TOP `bits_in_accum` bits are the unconsumed
-                                                       // stream, bytes are topped up when fewer than 5 valid bits remain, and each
-                                                       // extraction is guarded by an explicit `>= 5` assertion so the shift can
-                                                       // never go negative. At most 8+4 = 12 bits are ever buffered, so `u64` is
-                                                       // always sufficient regardless of `okm.len()`.
+    // Audit finding F17: extract exactly `CODE_LEN` contiguous 5-bit windows
+    // from the big-endian OKM bit stream (MSB-first), never fewer, never more.
+    // The previous implementation had a second loop that subtracted 5 from
+    // `bits_in_accum` while it was still 1–4 bits and then shifted `accum` by
+    // the resulting NEGATIVE amount — a shift-overflow panic in debug builds
+    // and masked/garbage index arithmetic in release. It was unreachable only
+    // because 7 bytes * 8 = 56 bits happened to exhaust the code length before
+    // the remainder hit 1–4 bits; ANY future change to the byte count, charset
+    // size, or code length would activate it.
+    //
+    // The rolling window below is the original algorithm minus the bug: `accum`
+    // is a shift register whose TOP `bits_in_accum` bits are the unconsumed
+    // stream, bytes are topped up when fewer than 5 valid bits remain, and each
+    // extraction is guarded by an explicit `>= 5` assertion so the shift can
+    // never go negative. At most 8+4 = 12 bits are ever buffered, so `u64` is
+    // always sufficient regardless of `okm.len()`.
     const CODE_LEN: usize = 12;
     let mut code = String::with_capacity(CODE_LEN);
     let mut accum: u64 = 0;

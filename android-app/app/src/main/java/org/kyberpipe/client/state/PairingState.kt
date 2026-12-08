@@ -53,9 +53,10 @@ class PairingState(
     var pendingKemHandleId by mutableStateOf<ULong?>(null)
     var kemCiphertext by mutableStateOf("")
 
-    /// QR-bound server cert hash (audit finding #15): preferred pin over
-    /// runtime capture at SAS-confirm time.
-    var qrServerCertHash by mutableStateOf("")
+    /// Target peer iroh EndpointId & transport metadata from the QR payload.
+    var tempEndpointId by mutableStateOf("")
+    var tempRelayUrl by mutableStateOf("")
+    var tempDirectHint by mutableStateOf("")
     /// Two-phase pairing commit mirrors (audit finding #6) — isPaired must NOT
     /// flip true until the desktop confirms the SAS.
     var pairingConfirmedPending by mutableStateOf(false)
@@ -115,25 +116,35 @@ class PairingState(
      */
     fun performKemHandshake(json: JSONObject) {
         val hostPkHex = json.optString("pqc_pub", json.optString("host_identity_pk_hex", ""))
-        val wireguardPkHex = json.optString("x25519_pub", json.optString("wireguard_pk_hex", ""))
-        if (hostPkHex.isEmpty() || wireguardPkHex.isEmpty()) {
+        val hostX25519PkHex = json.optString("x25519_pub", json.optString("host_x25519_pk_hex", ""))
+        if (hostPkHex.isEmpty() || hostX25519PkHex.isEmpty()) {
             addLog("[Pairing] Invalid QR: missing PQC public keys")
             Toast.makeText(context, "Invalid QR: missing cryptographic keys", Toast.LENGTH_LONG).show()
             return
         }
         tempHostPk = hostPkHex
         tempHostIp = json.optString("local_ip", "")
+        tempEndpointId = json.optString("endpoint_id", "").trim()
+        val serverCertHash = json.optString("server_cert_hash", "").trim()
+        if (serverCertHash.isNotEmpty() && !tempEndpointId.equals(serverCertHash, ignoreCase = true)) {
+            addLog("[Pairing] Aborted: endpoint_id does not match server_cert_hash pin")
+            Toast.makeText(context, "Invalid QR: certificate pin mismatch", Toast.LENGTH_LONG).show()
+            return
+        }
+        val rawRelayUrl = json.optString("relay_url", "").trim()
+        if (rawRelayUrl.isNotEmpty() && !org.kyberpipe.client.PairingManager.isValidRelayUrl(rawRelayUrl)) {
+            addLog("[Pairing] Aborted: invalid or insecure relay_url")
+            Toast.makeText(context, "Invalid QR: insecure relay URL", Toast.LENGTH_LONG).show()
+            return
+        }
+        tempRelayUrl = rawRelayUrl
+        tempDirectHint = org.kyberpipe.client.PairingManager.extractDirectHints(json).firstOrNull().orEmpty()
         // Remember the QR pairing nonce so it can be echoed back to the desktop
         // — the QR-nonce binding defeats blind pairing races (audit finding #20).
         val qrNonce = json.optString("pairing_nonce_hex", "")
         if (qrNonce.isNotEmpty()) {
             settings.pendingPairingNonce = qrNonce
         }
-        // QR-bound server cert hash (audit finding #5/#15).
-        qrServerCertHash = json.optString("server_cert_hash", "")
-        // Wi-Fi Direct (P2P) was removed from the product (audit finding #1):
-        // there is no `method == "p2p"` radio join path anymore. The QR's
-        // `method` field, if present, is ignored.
 
         val result = org.kyberpipe.client.PairingManager.performKemHandshake(
             json, keyPairHandle, context
@@ -141,39 +152,47 @@ class PairingState(
             addLog("[Pairing] Aborted: no keypair handle — regenerate the keypair and retry")
             return
         }
+        if (tempEndpointId.isEmpty()) tempEndpointId = result.endpointId
+        if (tempRelayUrl.isEmpty()) tempRelayUrl = result.relayUrl
+        if (tempDirectHint.isEmpty()) tempDirectHint = result.directHint
         sasCodeDisplay = result.sasCode
         pendingKemHandleId = result.kemHandleId
         kemCiphertext = result.kemCiphertext
         val clientMlkemPkHex = result.clientMlkemPkHex
         val clientX25519PkHex = result.clientX25519PkHex
 
+        if (tempEndpointId.isEmpty()) {
+            addLog("[Pairing] Invalid QR: missing peer iroh endpoint_id")
+            Toast.makeText(context, "Invalid QR: missing mesh endpoint ID", Toast.LENGTH_LONG).show()
+            return
+        }
+
         // Do NOT set isPaired yet — the host must first receive the ciphertext.
         // AUDIT #19: the transport + two-phase response parsing lives in the
         // plain [PairingController] (testable without Compose); this composable
         // state only renders the decision.
         var hostAccepted = false
-        if (tempHostIp.isNotEmpty()) {
-            val status = PairingController.sendCiphertextAndGetStatus(
-                context = context,
-                settings = settings,
-                hostIp = tempHostIp,
-                deviceName = settings.deviceName,
-                kemCiphertext = kemCiphertext,
-                clientMlkemPkHex = clientMlkemPkHex,
-                clientX25519PkHex = clientX25519PkHex,
-                sasCode = result.sasCode,
-                qrServerCertHash = qrServerCertHash,
-                addLog = addLog,
-            )
-            if (status == "pairing_pending_sas") {
-                addLog("[Pairing] Host received ciphertext — waiting for user to verify SAS")
-                hostAccepted = true
-            }
+        val status = PairingController.sendCiphertextAndGetStatus(
+            context = context,
+            settings = settings,
+            endpointId = tempEndpointId,
+            relayUrl = tempRelayUrl,
+            directHint = tempDirectHint,
+            deviceName = settings.deviceName,
+            kemCiphertext = kemCiphertext,
+            clientMlkemPkHex = clientMlkemPkHex,
+            clientX25519PkHex = clientX25519PkHex,
+            sasCode = result.sasCode,
+            addLog = addLog,
+        )
+        if (status == "pairing_pending_sas") {
+            addLog("[Pairing] Host received ciphertext — waiting for user to verify SAS")
+            hostAccepted = true
         }
         if (hostAccepted) {
-            tempPcName = "Linux Desktop workstation"
+            tempPcName = result.deviceName.ifEmpty { "Desktop Node" }
             showFirstConnectModal = true
-            addLog("[Pairing] Successfully verified host identity ($tempHostIp). SAS Code: $result.sasCode")
+            addLog("[Pairing] Verified peer EndpointId (${tempEndpointId.take(16)}...). SAS Code: ${result.sasCode}")
         }
     }
 
@@ -201,7 +220,21 @@ class PairingState(
                     else -> {
                         try {
                             val decoded = android.util.Base64.decode(rawInput, android.util.Base64.DEFAULT)
-                            val jsonStr = InflaterInputStream(ByteArrayInputStream(decoded)).bufferedReader().readText()
+                            val maxDecompressedBytes = 64 * 1024
+                            val inflaterStream = InflaterInputStream(ByteArrayInputStream(decoded))
+                            val buffer = ByteArray(4096)
+                            val out = java.io.ByteArrayOutputStream()
+                            var totalRead = 0
+                            while (true) {
+                                val n = inflaterStream.read(buffer, 0, buffer.size)
+                                if (n == -1) break
+                                totalRead += n
+                                if (totalRead > maxDecompressedBytes) {
+                                    throw IllegalArgumentException("Pairing payload exceeds maximum decompressed size")
+                                }
+                                out.write(buffer, 0, n)
+                            }
+                            val jsonStr = out.toString(Charsets.UTF_8.name())
                             addLog("[Pairing] Decompressed QR payload (${jsonStr.length} chars)")
                             performKemHandshake(JSONObject(jsonStr))
                         } catch (_: Exception) {
@@ -267,9 +300,10 @@ class PairingState(
                 return@launch
             }
             withContext(Dispatchers.IO) {
-                val realIp = tempHostIp.takeIf { it.isNotEmpty() }
-                    ?: settings.pairedHostIp.takeIf { it.isNotEmpty() }
-                if (realIp != null) {
+                val realEndpointId = tempEndpointId.takeIf { it.isNotEmpty() }
+                    ?: settings.pendingEndpointId.takeIf { it.isNotEmpty() }
+                    ?: settings.pairedEndpointId.takeIf { it.isNotEmpty() }
+                if (realEndpointId != null) {
                     val handle = keyPairHandle
                     val kemId = pendingKemHandleId
                     if (handle != null && kemId != null) {
@@ -286,21 +320,13 @@ class PairingState(
                         addLog("[Pairing] No KEM handle — session key handle not derived")
                     }
 
-                    // Pin the server TLS certificate ONLY after the user confirmed
-                    // the SAS — never on first connect (TOFU MitM hazard).
-                    val pin = qrServerCertHash.takeIf { it.isNotEmpty() }
-                        ?: uniffi.core_crypto.quicCaptureServerCertHash()
-                    if (pin != null && pin.isNotEmpty()) {
-                        try {
-                            uniffi.core_crypto.quicStoreServerPin(pin)
-                            settings.serverCertPin = pin
-                            addLog("[Pairing] Server cert pinned after SAS confirmation")
-                        } catch (pinErr: Exception) {
-                            addLog("[Pairing] Cert pin store failed: ${pinErr.message}")
-                        }
-                    } else {
-                        addLog("[Pairing] No server cert pin available")
-                    }
+                    // Pin the iroh EndpointId & relay URL ONLY after SAS confirmation.
+                    settings.pairedEndpointId = realEndpointId
+                    settings.pairedRelayUrl = tempRelayUrl.ifEmpty { settings.pendingRelayUrl }
+                    settings.pairedDirectHint = tempDirectHint.ifEmpty { settings.pendingDirectHint }
+                    settings.pendingEndpointId = ""
+                    settings.pendingRelayUrl = ""
+                    settings.pendingDirectHint = ""
 
                     settings.pairedDeviceName = tempPcName
                     // NOT committed yet — wait for the desktop's SAS confirmation
@@ -309,7 +335,6 @@ class PairingState(
                     settings.pendingPairingConfirmation = true
                     pairingConfirmedPending = true
                     pairingPendingStartedAt = System.currentTimeMillis()
-                    settings.pairedHostIp = realIp
                     showFirstConnectModal = false
                     setConnection(
                         "Waiting for desktop confirmation",

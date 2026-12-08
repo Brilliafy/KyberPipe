@@ -1,4 +1,4 @@
-use super::super::{generate_hybrid_keypair, HybridKeyPair, KyberError, RATCHET_REKEY_INTERVAL};
+use super::super::{HybridKeyPair, KyberError, RATCHET_REKEY_INTERVAL, generate_hybrid_keypair};
 use super::derive::derive_chain_keys_from_root;
 use super::resync::SkipKeyMap;
 use super::tlv::RatchetEncryptedMessage;
@@ -13,7 +13,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 /// surface owns a single module. Re-exported here so existing
 /// `super::state::now_unix_secs()` / `INCOMING_REKEY_TTL_SECS` call sites keep
 /// resolving unchanged.
-pub(crate) use super::policy::{now_unix_secs, INCOMING_REKEY_TTL_SECS, SEEN_SET_MAX};
+pub(crate) use super::policy::{INCOMING_REKEY_TTL_SECS, SEEN_SET_MAX, now_unix_secs};
 
 /// Process-wide count of rekey confirm-queue invariant violations (audit P1-3).
 /// The invariant guards the stale-carrier-poison defense (audit #2) and is now
@@ -192,8 +192,8 @@ impl ReplayWindow {
     /// oldest remaining generation. Replay detection only needs a bounded
     /// window around the current delivery position; the watermark + retained
     /// previous chain cover everything older.
-    pub(crate) fn record_delivered(&mut self, gen: u32, seq: u64) {
-        self.seen.insert((gen, seq));
+    pub(crate) fn record_delivered(&mut self, generation: u32, seq: u64) {
+        self.seen.insert((generation, seq));
         if self.seen.len() <= SEEN_SET_MAX {
             return;
         }
@@ -317,6 +317,9 @@ pub struct DoubleRatchetState {
     /// snapshot and capped by `SYNC_MAX_CUMULATIVE` so a compromised peer cannot
     /// force unbounded forward jumps / KDF work (audit finding #4).
     pub resync_forward_total: u64,
+    /// Selected AEAD cipher (`AES-256-GCM` on hardware-AES CPUs, `ChaCha20-Poly1305` fallback).
+    #[zeroize(skip)]
+    pub aead_alg: crate::crypto::AeadAlgorithm,
     /// Cache of the last-generated RekeyAck binary TLV, keyed by the carrier
     /// sequence it acknowledges (audit KYP-2026-02 #11). The poll layer uses a
     /// NON-CONSUMING peek so a lost poll response can retry the ack — but each
@@ -491,6 +494,7 @@ impl DoubleRatchetState {
             pending_rekey_ack_seq: None,
             is_initiator,
             resync_forward_total: 0,
+            aead_alg: crate::crypto::preferred_aead_algorithm(),
             peeked_ack_cache: None,
         })
     }
@@ -519,7 +523,7 @@ impl DoubleRatchetState {
             .replay_window
             .seen
             .iter()
-            .filter(|(gen, _)| *gen == self.ratchet_generation)
+            .filter(|(generation, _)| *generation == self.ratchet_generation)
             .map(|(_, seq)| *seq)
             .max();
         let contiguous = self.recv.message_count.saturating_sub(1);

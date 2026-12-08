@@ -153,23 +153,22 @@ pub(crate) fn parse_watermark_map(
 pub(crate) fn load_watermarks() -> std::collections::HashMap<String, Watermark> {
     let mut out: std::collections::HashMap<String, Watermark> = std::collections::HashMap::new();
     // Keyring tier (tamper-evident).
-    if let Ok(entry) = keyring::Entry::new("kyberpipe", KEYRING_RATCHET_WATERMARK) {
-        if let Ok(data) = entry.get_password() {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&data) {
-                for (peer, wm) in parse_watermark_map(&v) {
-                    let e = out.entry(peer).or_insert((0, 0, 0, 0));
-                    merge_watermark(e, &wm);
-                }
-            }
+    if let Ok(entry) = keyring::Entry::new("kyberpipe", KEYRING_RATCHET_WATERMARK)
+        && let Ok(data) = entry.get_password()
+        && let Ok(v) = serde_json::from_str::<serde_json::Value>(&data)
+    {
+        for (peer, wm) in parse_watermark_map(&v) {
+            let e = out.entry(peer).or_insert((0, 0, 0, 0));
+            merge_watermark(e, &wm);
         }
     }
     // File tier (fallback for keyring-less environments).
-    if let Ok(data) = std::fs::read_to_string(watermark_path()) {
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&data) {
-            for (peer, wm) in parse_watermark_map(&v) {
-                let e = out.entry(peer).or_insert((0, 0, 0, 0));
-                merge_watermark(e, &wm);
-            }
+    if let Ok(data) = std::fs::read_to_string(watermark_path())
+        && let Ok(v) = serde_json::from_str::<serde_json::Value>(&data)
+    {
+        for (peer, wm) in parse_watermark_map(&v) {
+            let e = out.entry(peer).or_insert((0, 0, 0, 0));
+            merge_watermark(e, &wm);
         }
     }
     out

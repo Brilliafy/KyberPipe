@@ -33,13 +33,33 @@ enum Commands {
 }
 
 async fn query_daemon(req: serde_json::Value) -> Result<serde_json::Value, String> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
     let uid = unsafe { libc::getuid() };
-    let runtime_dir = std::env::var("XDG_RUNTIME_DIR")
-        .unwrap_or_else(|_| format!("/run/user/{uid}"));
+    let runtime_dir =
+        std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| format!("/run/user/{uid}"));
     let socket_path = std::path::PathBuf::from(runtime_dir).join("kyberpipe.sock");
 
-    if !socket_path.exists() {
-        return Err("KyberPipe background daemon is not running.\nStart KyberPipe desktop app or run: systemctl --user start kyberpiped".to_string());
+    if let Some(parent) = socket_path.parent() {
+        let parent_meta = std::fs::symlink_metadata(parent).map_err(|_| {
+            "KyberPipe runtime directory is unavailable or inaccessible.".to_string()
+        })?;
+        if parent_meta.file_type().is_symlink()
+            || parent_meta.uid() != uid
+            || (parent_meta.mode() & 0o077) != 0
+        {
+            return Err("Refusing to connect: runtime directory has unsafe ownership or permissions.".to_string());
+        }
+    }
+
+    let sock_meta = std::fs::symlink_metadata(&socket_path).map_err(|_| {
+        "KyberPipe background daemon is not running.\nStart KyberPipe desktop app or run: systemctl --user start kyberpiped".to_string()
+    })?;
+    if !sock_meta.file_type().is_socket()
+        || sock_meta.uid() != uid
+        || (sock_meta.mode() & 0o077) != 0
+    {
+        return Err("Refusing to connect: kyberpipe.sock has unsafe ownership or permissions.".to_string());
     }
 
     let stream = tokio::net::UnixStream::connect(&socket_path)
@@ -48,7 +68,8 @@ async fn query_daemon(req: serde_json::Value) -> Result<serde_json::Value, Strin
 
     let (reader, mut writer) = stream.into_split();
     let req_str = serde_json::to_string(&req).map_err(|e| e.to_string())?;
-    writer.write_all(format!("{req_str}\n").as_bytes())
+    writer
+        .write_all(format!("{req_str}\n").as_bytes())
         .await
         .map_err(|e| format!("Failed to send command to daemon: {e}"))?;
 
@@ -66,39 +87,116 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
 
     match &cli.command {
-        Commands::Status => {
-            match query_daemon(serde_json::json!({"action": "status"})).await {
-                Ok(resp) => {
-                    let is_paired = resp.get("is_paired").and_then(|v| v.as_bool()).unwrap_or(false);
-                    let peer_name = resp.get("peer_device_name").and_then(|v| v.as_str()).unwrap_or("None");
-                    let status = resp.get("connection_status").and_then(|v| v.as_str()).unwrap_or("DISCONNECTED");
-                    let method = resp.get("connection_method").and_then(|v| v.as_str()).unwrap_or("None");
-                    let pqc = resp.get("pqc_algorithm").and_then(|v| v.as_str()).unwrap_or("NIST ML-KEM-768 + X25519");
+        Commands::Status => match query_daemon(serde_json::json!({"action": "status"})).await {
+            Ok(resp) => {
+                let is_paired = resp
+                    .get("is_paired")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let peer_name = resp
+                    .get("peer_device_name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("None");
+                let status = resp
+                    .get("connection_status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("DISCONNECTED");
+                let method = resp
+                    .get("connection_method")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("None");
+                let pqc = resp
+                    .get("pqc_algorithm")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Hybrid X25519 + ML-KEM-768");
+                let endpoint_id = resp
+                    .get("endpoint_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let relay_url = resp
+                    .get("relay_url")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("None");
+                let tor_active = resp
+                    .get("tor_shield_active")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let direct_p2p = resp
+                    .get("direct_p2p_enabled")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let personal_relay = resp
+                    .get("personal_relay_enabled")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
 
-                    println!("⚡ KyberPipe Status Indicator");
-                    println!("===========================");
-                    println!("Paired:              {}", if is_paired { format!("Yes ({peer_name})") } else { "No".to_string() });
-                    println!("Connection Status:   {}", status);
-                    println!("Transport Pathway:   {}", method);
-                    println!("Post-Quantum KEM:    {}", pqc);
-                    println!("Daemon IPC:          Active (/run/user/$UID/kyberpipe.sock)");
-                }
-                Err(e) => {
-                    eprintln!("⚡ KyberPipe Status Indicator");
-                    eprintln!("===========================");
-                    eprintln!("Error: {e}");
-                    std::process::exit(1);
-                }
-            }
-        }
-        Commands::Send { payload } => {
-            match query_daemon(serde_json::json!({"action": "send_text", "payload": payload})).await {
-                Ok(resp) => {
-                    let status = resp.get("status").and_then(|v| v.as_str()).unwrap_or("error");
-                    if status == "ok" {
-                        println!("✓ Sent text payload ({} bytes) over post-quantum encrypted QUIC", payload.len());
+                println!("⚡ KyberPipe Status Indicator");
+                println!("===========================");
+                println!(
+                    "Paired:              {}",
+                    if is_paired {
+                        format!("Yes ({peer_name})")
                     } else {
-                        let msg = resp.get("message").and_then(|v| v.as_str()).unwrap_or("Unknown error");
+                        "No".to_string()
+                    }
+                );
+                println!("Connection Status:   {}", status);
+                println!("Transport Pathway:   {}", method);
+                if !endpoint_id.is_empty() {
+                    println!("iroh EndpointId:     {}", endpoint_id);
+                }
+                println!(
+                    "Home Relay URL:      {}",
+                    if relay_url.is_empty() {
+                        "Direct / Pending"
+                    } else {
+                        relay_url
+                    }
+                );
+                println!(
+                    "Direct P2P Accel:    {}",
+                    if direct_p2p {
+                        "Enabled"
+                    } else {
+                        "Disabled (Relay-Only)"
+                    }
+                );
+                println!(
+                    "Tor Metadata Shield: {}",
+                    if tor_active { "Active (Arti)" } else { "Off" }
+                );
+                println!(
+                    "Personal Home Relay: {}",
+                    if personal_relay { "Enabled" } else { "Off" }
+                );
+                println!("Post-Quantum Crypto: {}", pqc);
+                println!("Daemon IPC:          Active (/run/user/$UID/kyberpipe.sock)");
+            }
+            Err(e) => {
+                eprintln!("⚡ KyberPipe Status Indicator");
+                eprintln!("===========================");
+                eprintln!("Error: {e}");
+                std::process::exit(1);
+            }
+        },
+        Commands::Send { payload } => {
+            match query_daemon(serde_json::json!({"action": "send_text", "payload": payload})).await
+            {
+                Ok(resp) => {
+                    let status = resp
+                        .get("status")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("error");
+                    if status == "ok" {
+                        println!(
+                            "✓ Sent text payload ({} bytes) over post-quantum encrypted QUIC",
+                            payload.len()
+                        );
+                    } else {
+                        let msg = resp
+                            .get("message")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("Unknown error");
                         eprintln!("✗ Failed to send text: {msg}");
                         std::process::exit(1);
                     }
@@ -113,15 +211,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             for p in paths {
                 // Strip file:// prefix if passed from file managers
                 let clean_path = p.strip_prefix("file://").unwrap_or(p);
-                match query_daemon(serde_json::json!({"action": "send_file", "path": clean_path})).await {
+                match query_daemon(serde_json::json!({"action": "send_file", "path": clean_path}))
+                    .await
+                {
                     Ok(resp) => {
-                        let status = resp.get("status").and_then(|v| v.as_str()).unwrap_or("error");
+                        let status = resp
+                            .get("status")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("error");
                         if status == "ok" {
-                            let name = resp.get("file_name").and_then(|v| v.as_str()).unwrap_or(clean_path);
+                            let name = resp
+                                .get("file_name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or(clean_path);
                             let size = resp.get("file_size").and_then(|v| v.as_u64()).unwrap_or(0);
                             println!("✓ Initiated P2P transfer for '{name}' ({size} bytes)");
                         } else {
-                            let msg = resp.get("message").and_then(|v| v.as_str()).unwrap_or("Unknown error");
+                            let msg = resp
+                                .get("message")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("Unknown error");
                             eprintln!("✗ Failed to send '{clean_path}': {msg}");
                         }
                     }
@@ -142,15 +251,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     println!("Stdin pipe input was empty.");
                     return Ok(());
                 }
-                match query_daemon(serde_json::json!({"action": "send_text", "payload": buffer})).await {
-                    Ok(_) => println!("✓ Streamed {} bytes from stdin to paired device", buffer.len()),
+                match query_daemon(serde_json::json!({"action": "send_text", "payload": buffer}))
+                    .await
+                {
+                    Ok(_) => println!(
+                        "✓ Streamed {} bytes from stdin to paired device",
+                        buffer.len()
+                    ),
                     Err(e) => {
                         eprintln!("✗ Stream failed: {e}");
                         std::process::exit(1);
                     }
                 }
             } else {
-                println!("Error: Non-TTY stdin pipe input required. Example: cat file.txt | kyberpipe stream");
+                println!(
+                    "Error: Non-TTY stdin pipe input required. Example: cat file.txt | kyberpipe stream"
+                );
             }
         }
     }

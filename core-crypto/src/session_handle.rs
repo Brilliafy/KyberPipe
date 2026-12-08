@@ -55,11 +55,11 @@ impl SessionRegistry {
     fn evict_lru(&mut self) {
         // Skip pinned handles — only churny TRANSIENT handles are evictable
         // (audit finding #23). Pinned handles must remain in the LRU queue.
-        if let Some(pos) = self.lru.iter().position(|h| !self.pinned.contains(h)) {
-            if let Some(oldest) = self.lru.remove(pos) {
-                self.keys.remove(&oldest);
-                self.fingerprints.remove(&oldest);
-            }
+        if let Some(pos) = self.lru.iter().position(|h| !self.pinned.contains(h))
+            && let Some(oldest) = self.lru.remove(pos)
+        {
+            self.keys.remove(&oldest);
+            self.fingerprints.remove(&oldest);
         }
     }
 
@@ -208,8 +208,9 @@ pub fn session_key_encrypt(handle: u64, data: &[u8]) -> Result<(Vec<u8>, Vec<u8>
         .ok_or_else(|| KyberError::CryptoError(format!("Invalid session key handle {handle}")))?;
 
     let mut nonce = [0u8; 12];
-    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut nonce);
-    let ciphertext = crate::crypto::encrypt_chacha20(&key.key, &nonce, data, &[])?;
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut nonce)
+        .map_err(|_| KyberError::CryptoError("CSPRNG failure".into()))?;
+    let ciphertext = crate::crypto::encrypt_adaptive(&key.key, &nonce, data, &[])?;
     Ok((nonce.to_vec(), ciphertext))
 }
 
@@ -234,7 +235,7 @@ pub fn session_key_decrypt(
     }
     let mut nonce_arr = [0u8; 12];
     nonce_arr.copy_from_slice(nonce);
-    crate::crypto::decrypt_chacha20(&key.key, &nonce_arr, ciphertext, &[])
+    crate::crypto::decrypt_adaptive(&key.key, &nonce_arr, ciphertext, &[])
 }
 
 /// Get a truncated, salted HMAC fingerprint for a session key handle (for logging/identification).
@@ -242,7 +243,7 @@ pub fn session_key_decrypt(
 pub fn session_key_hash(handle: u64) -> Result<String, KyberError> {
     let key = session_key_get(handle)
         .ok_or_else(|| KyberError::CryptoError(format!("Invalid session key handle {handle}")))?;
-    use hmac::{Hmac, Mac};
+    use hkdf::hmac::{Hmac, KeyInit, Mac};
     use sha2::Sha256;
     type HmacSha256 = Hmac<Sha256>;
     let mut mac = HmacSha256::new_from_slice(b"kyberpipe-session-id").unwrap();

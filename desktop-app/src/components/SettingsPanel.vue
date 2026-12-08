@@ -21,15 +21,15 @@ interface KeyPair {
 defineProps<{
   flightRecorderEnabled: boolean;
   neuralAnomalyEnabled: boolean;
-  beaconDiscoveryEnabled: boolean;
+  directP2pEnabled: boolean;
+  torShieldEnabled: boolean;
+  personalRelayEnabled: boolean;
+  customRelayUrl: string;
   keyPair: KeyPair | null;
   deviceName: string;
   devicePicture: string;
   pairedDeviceName: string;
   pairedDevicePicture: string;
-  ddnsHostname: string;
-  enableUpnp: boolean;
-  enableDdns: boolean;
   fileAccessGrantedDesktop: boolean;
   fileAccessGrantedPhone: boolean;
   themeMode: string; // "light" | "dark" | "auto"
@@ -38,12 +38,12 @@ defineProps<{
 const emit = defineEmits<{
   (e: "update:flightRecorderEnabled", val: boolean): void;
   (e: "update:neuralAnomalyEnabled", val: boolean): void;
-  (e: "update:beaconDiscoveryEnabled", val: boolean): void;
+  (e: "update:directP2pEnabled", val: boolean): void;
+  (e: "toggleTorShield", val: boolean): void;
+  (e: "update:personalRelayEnabled", val: boolean): void;
+  (e: "update:customRelayUrl", val: string): void;
   (e: "update:deviceName", val: string): void;
   (e: "update:devicePicture", val: string): void;
-  (e: "update:ddnsHostname", val: string): void;
-  (e: "update:enableUpnp", val: boolean): void;
-  (e: "update:enableDdns", val: boolean): void;
   (e: "update:fileAccessGrantedDesktop", val: boolean): void;
   (e: "update:fileAccessGrantedPhone", val: boolean): void;
   (e: "update:themeMode", val: string): void;
@@ -228,19 +228,65 @@ const handleFileChange = (event: Event) => {
       </div>
 
       <div class="card" style="padding: 1.5rem;">
-        <h3><Activity style="display:inline-block; vertical-align:middle; margin-right:0.25rem;" :size="16" /> LAN Discovery Beacon</h3>
-        <p class="card-desc">OPT-IN: when enabled, broadcasts your truncated key hash + LAN IP every 30s so companion devices can discover this desktop. Off by default (privacy). Never includes your device name.</p>
+        <h3><Activity style="display:inline-block; vertical-align:middle; margin-right:0.25rem;" :size="16" /> Direct P2P Acceleration</h3>
+        <p class="card-desc">Enables QUIC PATH_CHALLENGE NAT hole-punching and zero-drop LAN upgrades via iroh. Turn off to enforce Relay-Only IP privacy.</p>
         <div style="display: flex; align-items: center; gap: 0.75rem;">
           <label class="toggle-switch">
             <input 
               type="checkbox" 
-              id="check-beacon" 
-              :checked="beaconDiscoveryEnabled" 
-              @change="emit('update:beaconDiscoveryEnabled', ($event.target as HTMLInputElement).checked)" 
+              id="check-direct-p2p" 
+              :checked="directP2pEnabled" 
+              @change="emit('update:directP2pEnabled', ($event.target as HTMLInputElement).checked); emit('saveSettings')" 
             />
             <span class="toggle-slider"></span>
           </label>
-          <label for="check-beacon" style="color: var(--text-primary); cursor: pointer; font-size: 0.85rem;">Enable LAN discovery beacons</label>
+          <label for="check-direct-p2p" style="color: var(--text-primary); cursor: pointer; font-size: 0.85rem;">Allow direct peer-to-peer UDP paths</label>
+        </div>
+      </div>
+
+      <div class="card" style="padding: 1.5rem;">
+        <h3><Eye style="display:inline-block; vertical-align:middle; margin-right:0.25rem;" :size="16" /> Tor Metadata Shield (Embedded Arti)</h3>
+        <p class="card-desc">Routes encrypted relay traffic through the in-process pure-Rust Arti Tor client and forces relay-only mode so relay servers never learn your IP.</p>
+        <div style="display: flex; align-items: center; gap: 0.75rem;">
+          <label class="toggle-switch">
+            <input 
+              type="checkbox" 
+              id="check-tor-shield" 
+              :checked="torShieldEnabled" 
+              @change="emit('toggleTorShield', ($event.target as HTMLInputElement).checked)" 
+            />
+            <span class="toggle-slider"></span>
+          </label>
+          <label for="check-tor-shield" style="color: var(--text-primary); cursor: pointer; font-size: 0.85rem;">Enable Tor Metadata Shield</label>
+        </div>
+      </div>
+
+      <div class="card" style="padding: 1.5rem;">
+        <h3><Key style="display:inline-block; vertical-align:middle; margin-right:0.25rem;" :size="16" /> Personal Home-Node Relay & Custom Relay</h3>
+        <p class="card-desc">Optionally forward blind Noise E2E envelopes between your own devices (PC A -> Home PC -> Phone) without decrypting payloads, or pin a custom HTTPS iroh-relay URL.</p>
+        <div style="display: flex; align-items: center; gap: 0.75rem; margin-bottom: 1rem;">
+          <label class="toggle-switch">
+            <input 
+              type="checkbox" 
+              id="check-personal-relay" 
+              :checked="personalRelayEnabled" 
+              @change="emit('update:personalRelayEnabled', ($event.target as HTMLInputElement).checked); emit('saveSettings')" 
+            />
+            <span class="toggle-slider"></span>
+          </label>
+          <label for="check-personal-relay" style="color: var(--text-primary); cursor: pointer; font-size: 0.85rem;">Enable Personal Home-Node Relay</label>
+        </div>
+        <div class="input-group">
+          <label for="custom-relay-url">Custom iroh-relay HTTPS URL (optional):</label>
+          <input
+            id="custom-relay-url"
+            type="url"
+            class="input-text"
+            placeholder="https://relay.yourdomain.example"
+            :value="customRelayUrl"
+            @input="emit('update:customRelayUrl', ($event.target as HTMLInputElement).value)"
+            @blur="emit('saveSettings')"
+          />
         </div>
       </div>
     </div>

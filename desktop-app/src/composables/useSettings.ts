@@ -7,17 +7,15 @@ export function useSettings() {
   const devicePicture = ref("");
   const pairedDeviceName = ref("");
   const pairedDevicePicture = ref("");
-  const ddnsHostname = ref("");
-  const enableUpnp = ref(false);
-  const enableDdns = ref(false);
   const isPaired = ref(false);
   const fileAccessGrantedDesktop = ref(false);
   const fileAccessGrantedPhone = ref(false);
-  const pathwayOrder = ref<string[]>(["mdns_lan", "wireguard_wan"]);
   const themeMode = ref("auto");
-  // Audit finding #20 (opt-in discovery): LAN beacons default OFF and are only
-  // emitted when the user explicitly enables this toggle.
-  const beaconDiscoveryEnabled = ref(false);
+  const directP2pEnabled = ref(true);
+  const torShieldEnabled = ref(false);
+  const personalRelayEnabled = ref(false);
+  const customRelayUrl = ref("");
+  const inboundClipboardEnabled = ref(true);
 
   const isSystemDark = ref(window.matchMedia("(prefers-color-scheme: dark)").matches);
 
@@ -54,15 +52,15 @@ export function useSettings() {
       devicePicture.value = settings.device_picture || "";
       pairedDeviceName.value = settings.paired_device_name || "";
       pairedDevicePicture.value = settings.paired_device_picture || "";
-      ddnsHostname.value = settings.ddns_hostname || "";
-      enableUpnp.value = settings.enable_upnp || false;
-      enableDdns.value = settings.enable_ddns || false;
       isPaired.value = settings.is_paired || false;
       fileAccessGrantedDesktop.value = settings.file_access_granted_desktop || false;
       fileAccessGrantedPhone.value = settings.file_access_granted_phone || false;
       themeMode.value = settings.theme_mode || "auto";
-      pathwayOrder.value = settings.pathway_order || ["mdns_lan", "wireguard_wan"];
-      beaconDiscoveryEnabled.value = settings.beacon_discovery_enabled || false;
+      directP2pEnabled.value = settings.direct_p2p_enabled !== false;
+      torShieldEnabled.value = settings.tor_shield_enabled || false;
+      personalRelayEnabled.value = settings.personal_relay_enabled || false;
+      customRelayUrl.value = settings.custom_relay_url || "";
+      inboundClipboardEnabled.value = settings.inbound_clipboard_enabled !== false;
     } catch (e) {
       console.error("Load settings error:", e);
     }
@@ -75,16 +73,31 @@ export function useSettings() {
         devicePicture: devicePicture.value,
         pairedDeviceName: pairedDeviceName.value,
         pairedDevicePicture: pairedDevicePicture.value,
-        ddnsHostname: ddnsHostname.value,
-        enableUpnp: enableUpnp.value,
-        enableDdns: enableDdns.value,
         themeMode: themeMode.value,
-        pathwayOrder: pathwayOrder.value,
-        wireguardActive: true,
-        beaconDiscoveryEnabled: beaconDiscoveryEnabled.value,
+        directP2pEnabled: directP2pEnabled.value,
+        torShieldEnabled: torShieldEnabled.value,
+        personalRelayEnabled: personalRelayEnabled.value,
+        customRelayUrl: customRelayUrl.value,
+        inboundClipboardEnabled: inboundClipboardEnabled.value,
       });
     } catch (e) {
       console.error("Save settings error:", e);
+    }
+  };
+
+  const toggleTorShield = async (enabled: boolean) => {
+    try {
+      const token = await invoke<string>("request_privilege_token", {
+        action: "set_tor_shield_enabled",
+      });
+      const res = await invoke<{ active: boolean }>("set_tor_shield_enabled", {
+        enabled,
+        token,
+      });
+      torShieldEnabled.value = res.active;
+    } catch (e) {
+      console.error("Tor Metadata Shield toggle failed:", e);
+      torShieldEnabled.value = !enabled;
     }
   };
 
@@ -93,17 +106,18 @@ export function useSettings() {
     devicePicture,
     pairedDeviceName,
     pairedDevicePicture,
-    ddnsHostname,
-    enableUpnp,
-    enableDdns,
     isPaired,
     fileAccessGrantedDesktop,
     fileAccessGrantedPhone,
-    pathwayOrder,
     themeMode,
-    beaconDiscoveryEnabled,
+    directP2pEnabled,
+    torShieldEnabled,
+    personalRelayEnabled,
+    customRelayUrl,
+    inboundClipboardEnabled,
     loadSettings,
     saveSettings,
+    toggleTorShield,
     isSystemDark,
     currentThemeClass,
   };

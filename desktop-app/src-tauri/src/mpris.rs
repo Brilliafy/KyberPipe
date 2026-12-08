@@ -9,6 +9,25 @@ pub struct MprisRoot {
 
 pub struct MprisPlayer {
     state: Arc<AppState>,
+    last_action: std::sync::Mutex<Option<std::time::Instant>>,
+}
+
+impl MprisPlayer {
+    /// Enforce pairing and a 2-second cooldown on D-Bus MPRIS playback actions.
+    fn allow_playback_action(&self) -> bool {
+        if !self.state.settings.lock().is_paired {
+            return false;
+        }
+        let mut last = self.last_action.lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        if let Some(prev) = *last
+            && now.duration_since(prev) < std::time::Duration::from_secs(2)
+        {
+            return false;
+        }
+        *last = Some(now);
+        true
+    }
 }
 
 #[interface(name = "org.mpris.MediaPlayer2")]
@@ -24,14 +43,12 @@ impl MprisRoot {
     }
 
     async fn quit(&self) {
-        if let Some(app) = crate::handlers::APP_HANDLE.get() {
-            app.exit(0);
-        }
+        tracing::debug!("[MPRIS] Ignoring remote D-Bus Quit request");
     }
 
     #[zbus(property)]
     fn can_quit(&self) -> bool {
-        true
+        false
     }
 
     #[zbus(property)]
@@ -58,30 +75,41 @@ impl MprisRoot {
 #[interface(name = "org.mpris.MediaPlayer2.Player")]
 impl MprisPlayer {
     async fn next(&self) {
+        if !self.allow_playback_action() {
+            return;
+        }
         let media = self.state.get_media_state();
-        if let Some(action) = media
-            .actions
-            .iter()
-            .find(|a| a.title.to_lowercase().contains("next") || a.title.to_lowercase().contains("skip"))
-        {
+        if let Some(action) = media.actions.iter().find(|a| {
+            a.title.to_lowercase().contains("next") || a.title.to_lowercase().contains("skip")
+        }) {
             self.state.set_pending_media_action(Some(action.index));
-            self.state.add_log(format!("[MPRIS] Triggered Next (action index {})", action.index));
+            self.state.add_log(format!(
+                "[MPRIS] Triggered Next (action index {})",
+                action.index
+            ));
         }
     }
 
     async fn previous(&self) {
+        if !self.allow_playback_action() {
+            return;
+        }
         let media = self.state.get_media_state();
-        if let Some(action) = media
-            .actions
-            .iter()
-            .find(|a| a.title.to_lowercase().contains("prev") || a.title.to_lowercase().contains("back"))
-        {
+        if let Some(action) = media.actions.iter().find(|a| {
+            a.title.to_lowercase().contains("prev") || a.title.to_lowercase().contains("back")
+        }) {
             self.state.set_pending_media_action(Some(action.index));
-            self.state.add_log(format!("[MPRIS] Triggered Previous (action index {})", action.index));
+            self.state.add_log(format!(
+                "[MPRIS] Triggered Previous (action index {})",
+                action.index
+            ));
         }
     }
 
     async fn pause(&self) {
+        if !self.allow_playback_action() {
+            return;
+        }
         let media = self.state.get_media_state();
         if let Some(action) = media
             .actions
@@ -89,11 +117,17 @@ impl MprisPlayer {
             .find(|a| a.title.to_lowercase().contains("pause"))
         {
             self.state.set_pending_media_action(Some(action.index));
-            self.state.add_log(format!("[MPRIS] Triggered Pause (action index {})", action.index));
+            self.state.add_log(format!(
+                "[MPRIS] Triggered Pause (action index {})",
+                action.index
+            ));
         }
     }
 
     async fn play_pause(&self) {
+        if !self.allow_playback_action() {
+            return;
+        }
         let media = self.state.get_media_state();
         let target = if media.is_playing { "pause" } else { "play" };
         if let Some(action) = media
@@ -102,10 +136,20 @@ impl MprisPlayer {
             .find(|a| a.title.to_lowercase().contains(target))
         {
             self.state.set_pending_media_action(Some(action.index));
-            self.state.add_log(format!("[MPRIS] Triggered Play/Pause -> {target} (action index {})", action.index));
-        } else if let Some(action) = media.actions.iter().find(|a| a.title.to_lowercase().contains("toggle")) {
+            self.state.add_log(format!(
+                "[MPRIS] Triggered Play/Pause -> {target} (action index {})",
+                action.index
+            ));
+        } else if let Some(action) = media
+            .actions
+            .iter()
+            .find(|a| a.title.to_lowercase().contains("toggle"))
+        {
             self.state.set_pending_media_action(Some(action.index));
-            self.state.add_log(format!("[MPRIS] Triggered Play/Pause toggle (action index {})", action.index));
+            self.state.add_log(format!(
+                "[MPRIS] Triggered Play/Pause toggle (action index {})",
+                action.index
+            ));
         }
     }
 
@@ -114,6 +158,9 @@ impl MprisPlayer {
     }
 
     async fn play(&self) {
+        if !self.allow_playback_action() {
+            return;
+        }
         let media = self.state.get_media_state();
         if let Some(action) = media
             .actions
@@ -121,7 +168,10 @@ impl MprisPlayer {
             .find(|a| a.title.to_lowercase().contains("play"))
         {
             self.state.set_pending_media_action(Some(action.index));
-            self.state.add_log(format!("[MPRIS] Triggered Play (action index {})", action.index));
+            self.state.add_log(format!(
+                "[MPRIS] Triggered Play (action index {})",
+                action.index
+            ));
         }
     }
 
@@ -155,43 +205,44 @@ impl MprisPlayer {
     #[zbus(property)]
     fn can_go_next(&self) -> bool {
         let media = self.state.get_media_state();
-        media
-            .actions
-            .iter()
-            .any(|a| a.title.to_lowercase().contains("next") || a.title.to_lowercase().contains("skip"))
+        media.actions.iter().any(|a| {
+            a.title.to_lowercase().contains("next") || a.title.to_lowercase().contains("skip")
+        })
     }
 
     #[zbus(property)]
     fn can_go_previous(&self) -> bool {
         let media = self.state.get_media_state();
-        media
-            .actions
-            .iter()
-            .any(|a| a.title.to_lowercase().contains("prev") || a.title.to_lowercase().contains("back"))
+        media.actions.iter().any(|a| {
+            a.title.to_lowercase().contains("prev") || a.title.to_lowercase().contains("back")
+        })
     }
 
     #[zbus(property)]
-    fn metadata(&self) -> std::collections::HashMap<String, zbus::zvariant::Value<'_>> {
-        use zbus::zvariant::Value;
+    fn metadata(&self) -> std::collections::HashMap<String, zbus::Variant<'_>> {
+        use zbus::Variant;
         let mut map = std::collections::HashMap::new();
         let media = self.state.get_media_state();
         map.insert(
             "mpris:trackid".to_string(),
-            Value::from("/org/mpris/MediaPlayer2/track/0"),
+            Variant::from("/org/mpris/MediaPlayer2/track/0"),
         );
         if !media.title.is_empty() {
-            map.insert("xesam:title".to_string(), Value::from(media.title.clone()));
+            map.insert(
+                "xesam:title".to_string(),
+                Variant::from(media.title.clone()),
+            );
         }
         if !media.artist.is_empty() {
             map.insert(
                 "xesam:artist".to_string(),
-                Value::from(vec![media.artist.clone()]),
+                Variant::from(vec![media.artist.clone()]),
             );
         }
-        if !media.album_art.is_empty() {
+        if media.album_art.starts_with("data:image/") && media.album_art.len() <= 256 * 1024 {
             map.insert(
                 "mpris:artUrl".to_string(),
-                Value::from(media.album_art.clone()),
+                Variant::from(media.album_art.clone()),
             );
         }
         map
@@ -200,25 +251,25 @@ impl MprisPlayer {
 
 pub fn start_mpris_service(state: Arc<AppState>) {
     tauri::async_runtime::spawn(async move {
-        let root = MprisRoot { state: state.clone() };
-        let player = MprisPlayer { state };
-        let conn_res = zbus::connection::Builder::session()
-            .and_then(|b| b.name("org.mpris.MediaPlayer2.kyberpipe"))
-            .and_then(|b| b.serve_at("/org/mpris/MediaPlayer2", root))
-            .and_then(|b| b.serve_at("/org/mpris/MediaPlayer2", player));
+        let root = MprisRoot {
+            state: state.clone(),
+        };
+        let player = MprisPlayer {
+            state,
+            last_action: std::sync::Mutex::new(None),
+        };
+        let builder = zbus::connection::Builder::session()
+            .name("org.mpris.MediaPlayer2.kyberpipe")
+            .serve_at("/org/mpris/MediaPlayer2", root)
+            .serve_at("/org/mpris/MediaPlayer2", player);
 
-        match conn_res {
-            Ok(builder) => match builder.build().await {
-                Ok(_conn) => {
-                    eprintln!("[MPRIS] Registered D-Bus service org.mpris.MediaPlayer2.kyberpipe");
-                    std::future::pending::<()>().await;
-                }
-                Err(e) => {
-                    tracing::debug!("[MPRIS] Failed to connect to session bus: {e}");
-                }
-            },
+        match builder.build().await {
+            Ok(_conn) => {
+                eprintln!("[MPRIS] Registered D-Bus service org.mpris.MediaPlayer2.kyberpipe");
+                std::future::pending::<()>().await;
+            }
             Err(e) => {
-                tracing::debug!("[MPRIS] Failed to configure D-Bus connection: {e}");
+                tracing::debug!("[MPRIS] Failed to connect to session bus: {e}");
             }
         }
     });

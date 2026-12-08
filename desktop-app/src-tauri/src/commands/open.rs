@@ -50,10 +50,26 @@ pub fn open_external_url(url: String, token: String) -> Result<(), String> {
         return Err("URL cannot start with a dash".to_string());
     }
 
-    // Open with the OS default handler.
-    // Note: xdg-open does not accept '--' (it fails with "xdg-open: unexpected option '--'").
-    // The scheme check above strictly ensures the URL starts with https://, mailto:, or kyberpipe://.
-    std::process::Command::new("xdg-open")
+    // Open with the OS default handler using a fixed absolute path (not PATH)
+    // to prevent PATH-shadowing hijacks; in Flatpak, delegate via XDG portal.
+    if crate::portal::is_flatpak() {
+        std::process::Command::new("/usr/bin/gio")
+            .args(["open", &url])
+            .spawn()
+            .map_err(|e| format!("Failed to open URL via gio: {e}"))?;
+        return Ok(());
+    }
+    static XDG_OPEN: std::sync::LazyLock<Option<std::path::PathBuf>> =
+        std::sync::LazyLock::new(|| {
+            ["/usr/bin/xdg-open", "/bin/xdg-open", "/usr/local/bin/xdg-open"]
+                .iter()
+                .map(std::path::PathBuf::from)
+                .find(|p| p.exists())
+        });
+    let bin = XDG_OPEN
+        .as_deref()
+        .ok_or_else(|| "xdg-open not found in standard system paths".to_string())?;
+    std::process::Command::new(bin)
         .arg(&url)
         .spawn()
         .map_err(|e| format!("Failed to open URL: {e}"))?;
@@ -63,24 +79,24 @@ pub fn open_external_url(url: String, token: String) -> Result<(), String> {
 /// An https URL must have a non-empty host, no embedded credentials and no
 /// whitespace/control characters.
 fn validate_https_url(url: &str) -> bool {
-    let rest = match url.strip_prefix("https://") {
-        Some(r) => r,
-        None => return false,
-    };
-    if rest.is_empty()
-        || rest.contains('@')
-        || rest.contains(char::is_whitespace)
-        || rest.chars().any(char::is_control)
-    {
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return false;
     }
-    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
-    !host.is_empty()
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    parsed.scheme() == "https"
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.host_str().is_some_and(|h| !h.is_empty())
 }
 
 /// A mailto URL must carry a valid-looking address (local part, '@', dot-ful
-/// domain).
+/// domain) and no whitespace or control characters.
 fn validate_mailto_url(url: &str) -> bool {
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
     let addr = url
         .strip_prefix("mailto:")
         .unwrap_or("")
@@ -99,6 +115,9 @@ fn validate_mailto_url(url: &str) -> bool {
 /// `pairing_nonce_hex` and a 64-hex `server_cert_hash`. A link missing either
 /// (or carrying raw data outside `data=`) is rejected.
 fn validate_pairing_deep_link(url: &str) -> bool {
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
     let rest = match url.strip_prefix("kyberpipe://") {
         Some(r) => r,
         None => return false,
@@ -152,7 +171,12 @@ fn validate_pairing_payload(data: &str) -> bool {
     let cert_ok = !cert_hash.is_empty()
         && cert_hash.len() == 64
         && cert_hash.chars().all(|c| c.is_ascii_hexdigit());
-    nonce_ok && cert_ok
+    let endpoint_id = json
+        .get("endpoint_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let endpoint_ok = endpoint_id.is_empty() || endpoint_id.eq_ignore_ascii_case(cert_hash);
+    nonce_ok && cert_ok && endpoint_ok
 }
 
 #[cfg(test)]
@@ -177,6 +201,7 @@ mod tests {
         assert!(!validate_mailto_url("mailto:user@"));
         assert!(!validate_mailto_url("mailto:@example.com"));
         assert!(!validate_mailto_url("mailto:notanemail"));
+        assert!(!validate_mailto_url("mailto:user@example.com\nX-Inject: 1"));
     }
 
     #[test]
@@ -184,7 +209,7 @@ mod tests {
         // Origin + data-param checks.
         assert!(!validate_pairing_deep_link("kyberpipe://evil?data=x"));
         assert!(!validate_pairing_deep_link("kyberpipe://pair")); // no data param
-                                                                  // Payload must be base64(zlib) JSON carrying nonce + cert pin.
+        // Payload must be base64(zlib) JSON carrying nonce + cert pin.
         let build = |nonce: &str, cert: &str| -> String {
             let json = format!(r#"{{"pairing_nonce_hex":"{nonce}","server_cert_hash":"{cert}"}}"#);
             let mut encoder =

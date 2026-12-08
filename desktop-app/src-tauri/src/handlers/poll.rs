@@ -47,12 +47,11 @@ fn cached_clipboard_read() -> Vec<u8> {
         return Vec::new();
     }
     let now = Instant::now();
-    if let Ok(cache) = CLIPBOARD_CACHE.lock() {
-        if let Some((at, bytes)) = cache.as_ref() {
-            if now.duration_since(*at) < CLIPBOARD_CACHE_TTL {
-                return bytes.clone();
-            }
-        }
+    if let Ok(cache) = CLIPBOARD_CACHE.lock()
+        && let Some((at, bytes)) = cache.as_ref()
+        && now.duration_since(*at) < CLIPBOARD_CACHE_TTL
+    {
+        return bytes.clone();
     }
     // Cache miss — perform the blocking read (caller should be on a
     // spawn_blocking thread; see handle_poll).
@@ -244,7 +243,7 @@ fn ratchet_dirty_since_last_persist(peer: &str) -> bool {
         Ok(Some(w)) => w,
         _ => return false,
     };
-    let (epoch, gen, send, recv) = (
+    let (epoch, generation, send, recv) = (
         wm.pairing_epoch,
         wm.ratchet_generation,
         wm.send_message_count,
@@ -254,9 +253,9 @@ fn ratchet_dirty_since_last_persist(peer: &str) -> bool {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let last = guard.get(peer).copied().unwrap_or((0, 0, 0, 0));
-    let dirty = (epoch, gen, send, recv) != last;
+    let dirty = (epoch, generation, send, recv) != last;
     if dirty {
-        guard.insert(peer.to_string(), (epoch, gen, send, recv));
+        guard.insert(peer.to_string(), (epoch, generation, send, recv));
     }
     dirty
 }
@@ -369,8 +368,8 @@ async fn build_poll_response(
             crate::handlers::FORCE_EMPTY_CLIPBOARD.load(std::sync::atomic::Ordering::Acquire);
         #[cfg(not(test))]
         let hermetic = false;
-        if !peer.is_empty() && !hermetic {
-            if let Some(sk) = crate::ratchet_store::snapshot_key_from_keyring() {
+        if !peer.is_empty() && !hermetic
+            && let Some(sk) = crate::ratchet_store::snapshot_key_from_keyring() {
                 // AUDIT FINDING #11: persist ONLY when the ratchet actually
                 // mutated since the last write. The legacy unconditional
                 // persist performed a keyring watermark RPC + a full
@@ -381,7 +380,6 @@ async fn build_poll_response(
                     crate::ratchet_store::persist_all_ratchet_sessions(&sk);
                 }
             }
-        }
 
         // 4. Generate OUR ratchet-encrypted response payloads (ratchet-
         // mutating, same blocking closure — audit #8).
@@ -440,21 +438,27 @@ async fn build_poll_response(
     }
     manifest.push("latest_clip_encrypted");
 
-    if let Some(bin) = ack_bin {
-        if let Some(obj) = resp.as_object_mut() {
-            obj.insert("rekey_ack_encrypted".to_string(), serde_json::json!({
+    if let Some(bin) = ack_bin
+        && let Some(obj) = resp.as_object_mut()
+    {
+        obj.insert(
+            "rekey_ack_encrypted".to_string(),
+            serde_json::json!({
                 "tlv_b64": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bin)
-            }));
-            manifest.push("rekey_ack_encrypted");
-        }
+            }),
+        );
+        manifest.push("rekey_ack_encrypted");
     }
-    if let Some(bin) = sync_bin {
-        if let Some(obj) = resp.as_object_mut() {
-            obj.insert("sync".to_string(), serde_json::json!({
+    if let Some(bin) = sync_bin
+        && let Some(obj) = resp.as_object_mut()
+    {
+        obj.insert(
+            "sync".to_string(),
+            serde_json::json!({
                 "tlv_b64": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bin),
-            }));
-            manifest.push("sync");
-        }
+            }),
+        );
+        manifest.push("sync");
     }
     if let Some(obj) = resp.as_object_mut() {
         obj.insert(

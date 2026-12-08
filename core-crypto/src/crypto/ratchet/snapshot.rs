@@ -122,6 +122,8 @@ pub struct RatchetSnapshot {
     /// path after a process restart.
     #[serde(default)]
     pub pending_proposal_attached_at_unix: Option<u64>,
+    #[serde(default)]
+    pub aead_alg: crate::crypto::AeadAlgorithm,
 }
 
 impl DoubleRatchetState {
@@ -209,6 +211,7 @@ impl DoubleRatchetState {
             outgoing_rekey_payload: self.outgoing_proposal.rekey_payload.clone(),
             resync_forward_total: self.resync_forward_total,
             pending_proposal_attached_at_unix: self.incoming_proposal.attached_at_unix,
+            aead_alg: self.aead_alg,
         }
     }
 
@@ -325,12 +328,12 @@ impl DoubleRatchetState {
         // Re-attach the persisted rekey payload to the (single) pending entry,
         // if one was stored. Timestamps are reset to now so the retry TTL
         // starts fresh after a restart.
-        if let Some((xpk, mpk, ct)) = snap.outgoing_rekey_payload.clone() {
-            if let Some(entry) = rekey_pending_confirm_queue.back_mut() {
-                entry.rekey_x25519_pk = xpk;
-                entry.rekey_mlkem_pk = mpk;
-                entry.rekey_ciphertext = ct;
-            }
+        if let Some((xpk, mpk, ct)) = snap.outgoing_rekey_payload.clone()
+            && let Some(entry) = rekey_pending_confirm_queue.back_mut()
+        {
+            entry.rekey_x25519_pk = xpk;
+            entry.rekey_mlkem_pk = mpk;
+            entry.rekey_ciphertext = ct;
         }
         let _ = &mut rekey_pending_confirm_queue;
         Ok(Self {
@@ -385,6 +388,7 @@ impl DoubleRatchetState {
             pending_rekey_ack_seq: snap.pending_rekey_ack_seq,
             is_initiator: snap.is_initiator,
             resync_forward_total: snap.resync_forward_total,
+            aead_alg: snap.aead_alg,
             // Transient (not persisted): the idempotent-peek cache starts empty.
             peeked_ack_cache: None,
         })

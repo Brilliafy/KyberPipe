@@ -37,11 +37,11 @@ pub fn check_firewall(state: State<'_, std::sync::Arc<AppState>>) -> FirewallSta
             let check = std::process::Command::new("firewall-cmd")
                 .args(["--query-port", "9876/udp"])
                 .output();
-            if let Ok(c) = check {
-                if !c.status.success() {
-                    status.port_open = false;
-                    status.commands.push("sudo firewall-cmd --add-port=9876/udp --permanent && sudo firewall-cmd --reload".to_string());
-                }
+            if let Ok(c) = check
+                && !c.status.success()
+            {
+                status.port_open = false;
+                status.commands.push("sudo firewall-cmd --add-port=9876/udp --permanent && sudo firewall-cmd --reload".to_string());
             }
         }
     }
@@ -63,17 +63,17 @@ pub fn check_firewall(state: State<'_, std::sync::Arc<AppState>>) -> FirewallSta
         }
     }
 
-    if !status.firewalld_active && !status.ufw_active {
-        if let Ok(out) = std::process::Command::new("iptables")
+    if !status.firewalld_active
+        && !status.ufw_active
+        && let Ok(out) = std::process::Command::new("iptables")
             .args(["-L", "INPUT", "-n"])
             .output()
-        {
-            let ipt = String::from_utf8_lossy(&out.stdout);
-            if ipt.contains("DROP") || ipt.contains("REJECT") {
-                status
-                    .commands
-                    .push("sudo iptables -A INPUT -p udp --dport 9876 -j ACCEPT".to_string());
-            }
+    {
+        let ipt = String::from_utf8_lossy(&out.stdout);
+        if ipt.contains("DROP") || ipt.contains("REJECT") {
+            status
+                .commands
+                .push("sudo iptables -A INPUT -p udp --dport 9876 -j ACCEPT".to_string());
         }
     }
 
@@ -98,14 +98,14 @@ pub fn request_firewall_open(token: String) -> Result<String, String> {
         "firewall-applet",
         "xfce-firewall",
     ] {
-        if let Ok(out) = std::process::Command::new("which").arg(gui_app).output() {
-            if !out.stdout.is_empty() {
-                let _ = std::process::Command::new(gui_app).spawn();
-                return Ok(format!(
-                    "Opened {} GUI. Please add port 9876/udp to the firewall.",
-                    gui_app
-                ));
-            }
+        if let Ok(out) = std::process::Command::new("which").arg(gui_app).output()
+            && !out.stdout.is_empty()
+        {
+            let _ = std::process::Command::new(gui_app).spawn();
+            return Ok(format!(
+                "Opened {} GUI. Please add port 9876/udp to the firewall.",
+                gui_app
+            ));
         }
     }
 
@@ -130,19 +130,18 @@ pub fn request_firewall_open(token: String) -> Result<String, String> {
             "kyberpipe-sync",
         ])
         .output()
+        && out.status.success()
     {
-        if out.status.success() {
-            let _ = std::process::Command::new("busctl")
-                .args([
-                    "call",
-                    "org.fedoraproject.FirewallD1",
-                    "/org/fedoraproject/FirewallD1",
-                    "org.fedoraproject.FirewallD1",
-                    "Reload",
-                ])
-                .output();
-            return Ok("Port opened via D-Bus/Polkit".to_string());
-        }
+        let _ = std::process::Command::new("busctl")
+            .args([
+                "call",
+                "org.fedoraproject.FirewallD1",
+                "/org/fedoraproject/FirewallD1",
+                "org.fedoraproject.FirewallD1",
+                "Reload",
+            ])
+            .output();
+        return Ok("Port opened via D-Bus/Polkit".to_string());
     }
 
     Ok(String::new())

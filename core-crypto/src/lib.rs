@@ -442,6 +442,13 @@ pub fn hex_decode(encoded: String) -> Result<Vec<u8>, KyberError> {
     hex::decode(&encoded).map_err(|e| KyberError::SerializationError(e.to_string()))
 }
 
+/// Shared wire frame size bound (AUDIT P1-1): exported through UniFFI so the
+/// Android companion enforces the exact same cap as the desktop producer.
+#[uniffi::export]
+pub fn max_message_size() -> u64 {
+    quic_app::MAX_MESSAGE_SIZE as u64
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -469,10 +476,10 @@ mod tests {
     #[test]
     fn test_pairing_public_retains_private_key() {
         // Clear any prior registry state.
-        if let Some(cell) = PAIRING_KEYPAIR.get() {
-            if let Ok(mut g) = cell.lock() {
-                *g = None;
-            }
+        if let Some(cell) = PAIRING_KEYPAIR.get()
+            && let Ok(mut g) = cell.lock()
+        {
+            *g = None;
         }
         let public = generate_pq_pairing_public().expect("pairing public");
         let stored = get_pq_pairing_keypair().expect("private half must survive");

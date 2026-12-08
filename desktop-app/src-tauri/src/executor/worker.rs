@@ -1,5 +1,5 @@
-use super::boa_sandbox::run_boa_inner;
 use super::ScriptExecutionResult;
+use super::boa_sandbox::run_boa_inner;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;

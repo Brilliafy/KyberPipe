@@ -3,9 +3,9 @@
 //! monolith so the runtime lifecycle and the FFI record types live apart from
 //! the process-wide destruction machinery).
 
+use crate::PqPairingPublic;
 use crate::error::KyberError;
 use crate::kem_handle;
-use crate::PqPairingPublic;
 use zeroize::Zeroize;
 
 /// Ensure panics in native Rust code never unwind across FFI boundaries (JNI/C ABI)

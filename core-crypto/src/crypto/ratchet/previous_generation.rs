@@ -4,7 +4,7 @@
 //! the previous-generation path, the dispatch table and the resync module each
 //! live in their own file.
 
-use super::super::{decrypt_chacha20, KyberError};
+use super::super::{KyberError, decrypt_aead};
 use super::resync::{advance_receiving_chain, prune_skip_keys, try_decrypt_with_cached_key};
 use crate::crypto::ratchet::state::DoubleRatchetState;
 use hkdf::Hkdf;
@@ -32,7 +32,7 @@ impl DoubleRatchetState {
             self.previous_recv_anchor,
             self.previous_recv_gen,
         ) {
-            (Some(ck), Some(anchor), Some(gen)) => (ck, anchor, gen),
+            (Some(ck), Some(anchor), Some(generation)) => (ck, anchor, generation),
             _ => return Ok(None),
         };
         if nonce_gen != prev_gen {
@@ -47,6 +47,7 @@ impl DoubleRatchetState {
         // the cache is the ONLY path that can deliver them. A key present here
         // means the message was never delivered (keys are removed at delivery),
         // so this cannot re-accept a replay.
+        let aead_alg = self.aead_alg;
         if let Some(plaintext) = {
             let store = self
                 .skip_message_keys
@@ -60,7 +61,7 @@ impl DoubleRatchetState {
             // found no key and the retained chain cannot step below its anchor,
             // a deterministic message-loss DoS on out-of-order deliveries
             // straddling a rekey commit.
-            try_decrypt_with_cached_key(store, nonce_gen, seq, nonce, ciphertext, aad)?
+            try_decrypt_with_cached_key(store, aead_alg, nonce_gen, seq, nonce, ciphertext, aad)?
         } {
             self.replay_window.record_delivered(nonce_gen, seq);
             // Keep the delivery watermark in sync so a genuine duplicate that
@@ -91,13 +92,13 @@ impl DoubleRatchetState {
         // previous-generation sequence number at commit time. A message at or
         // below it was already delivered (possibly via a skip key that the
         // commit then cleared) — accepting it again would be a replay window.
-        if let Some(watermark) = self.replay_window.prev_gen_highest_delivered {
-            if seq <= watermark {
-                return Err(KyberError::CryptoError(format!(
-                    "Previous-generation message seq {} already delivered (watermark {}) — replay",
-                    seq, watermark
-                )));
-            }
+        if let Some(watermark) = self.replay_window.prev_gen_highest_delivered
+            && seq <= watermark
+        {
+            return Err(KyberError::CryptoError(format!(
+                "Previous-generation message seq {} already delivered (watermark {}) — replay",
+                seq, watermark
+            )));
         }
         let (next_ck, skip_map) =
             advance_receiving_chain(&prev_ck, prev_anchor, seq, prev_gen, self.max_skip)?;
@@ -114,7 +115,7 @@ impl DoubleRatchetState {
         let mut msg_key: Zeroizing<[u8; 32]> = Zeroizing::new([0u8; 32]);
         hk.expand(b"kyberpipe-msg-key", &mut *msg_key)
             .map_err(|e| KyberError::CryptoError(e.to_string()))?;
-        let plaintext = decrypt_chacha20(&msg_key, nonce, ciphertext, aad)?;
+        let plaintext = decrypt_aead(self.aead_alg, &msg_key, nonce, ciphertext, aad)?;
         // AEAD verified — commit the advance on the retained previous chain.
         self.previous_recv_chain_key = Some(next_ck);
         self.previous_recv_anchor = Some(seq + 1);

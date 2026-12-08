@@ -28,11 +28,11 @@ impl SettingsService {
                 &mut settings.device_picture,
                 &mut settings.paired_device_picture,
             ] {
-                if let Some(value) = field.as_mut() {
-                    if value.starts_with(crate::ratchet_store::SETTINGS_MEDIA_WRAP_MARKER) {
-                        *value = crate::ratchet_store::decrypt_settings_media_field(&key, value)
-                            .unwrap_or_default();
-                    }
+                if let Some(value) = field.as_mut()
+                    && value.starts_with(crate::ratchet_store::SETTINGS_MEDIA_WRAP_MARKER)
+                {
+                    *value = crate::ratchet_store::decrypt_settings_media_field(&key, value)
+                        .unwrap_or_default();
                 }
             }
         }
@@ -76,14 +76,12 @@ impl SettingsService {
                     &mut settings.device_picture,
                     &mut settings.paired_device_picture,
                 ] {
-                    if let Some(value) = field.as_mut() {
-                        if !value.is_empty()
-                            && !value.starts_with(crate::ratchet_store::SETTINGS_MEDIA_WRAP_MARKER)
-                        {
-                            *value =
-                                crate::ratchet_store::encrypt_settings_media_field(&key, value)
-                                    .unwrap_or_else(|| value.clone());
-                        }
+                    if let Some(value) = field.as_mut()
+                        && !value.is_empty()
+                        && !value.starts_with(crate::ratchet_store::SETTINGS_MEDIA_WRAP_MARKER)
+                    {
+                        *value = crate::ratchet_store::encrypt_settings_media_field(&key, value)
+                            .unwrap_or_else(|| value.clone());
                     }
                 }
             }

@@ -77,12 +77,12 @@ internal fun SettingsPairingSection(
                                 // block_on_sync — run it off the Main thread.
                                 unpairScope.launch {
                                     withContext(Dispatchers.IO) {
-                                        val hostIp = settings.pairedHostIp
-                                        if (hostIp.isNotEmpty()) {
+                                        val endpointId = settings.pairedEndpointId
+                                        if (endpointId.isNotEmpty()) {
                                             try {
-                                                uniffi.core_crypto.quicSendAndRecv(0x05.toUByte(), "{}")
+                                                uniffi.core_crypto.quicSendAndRecvTo(endpointId, 0x05.toUByte(), "{}")
                                             } catch (e: Exception) {
-                                                Log.e("KyberpipeSettings", "QUIC unpair failed: ${e.message}")
+                                                Log.e("KyberpipeSettings", "Mesh unpair failed: ${e.message}")
                                             }
                                         }
                                     }
@@ -92,6 +92,9 @@ internal fun SettingsPairingSection(
                                 }
                                 settings.isPaired = false
                                 settings.pairedDeviceName = ""
+                                settings.pairedEndpointId = ""
+                                settings.pairedRelayUrl = ""
+                                settings.pairedDirectHint = ""
                                 onPairingConfigChange("")
                                 showUnpairConfirm = false
                             },

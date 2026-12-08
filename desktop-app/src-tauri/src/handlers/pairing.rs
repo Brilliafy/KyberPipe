@@ -3,8 +3,8 @@ use crate::state::PairingPhase;
 use crate::state::SecureString;
 use serde::Deserialize;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use subtle::ConstantTimeEq;
 
@@ -94,7 +94,7 @@ pub(crate) async fn handle_pairing(
             .to_string()
             .into_bytes();
     }
-    if !check_pairing_rate_limit(peer_ip) {
+    if !check_pairing_rate_limit(peer_ip, Some(&peer_cert_hash)) {
         s.add_log("[Pairing] Rate limited — too many pairing requests".to_string());
         return r#"{"status":"error","reason":"Rate limited"}"#.to_string().into_bytes();
     }
@@ -102,9 +102,6 @@ pub(crate) async fn handle_pairing(
         let settings = s.settings.lock();
         if settings.is_paired {
             s.add_log("[Pairing] Rejected: already paired. Unpair first to re-pair.".to_string());
-            // Audit KYP-2026-02 #12: every pairing rejection must terminate the
-            // phase machine in Failed — never a dangling PendingKem/Confirmed.
-            s.fail_pairing();
             return r#"{"status":"error","reason":"Already paired"}"#
                 .to_string()
                 .into_bytes();
@@ -133,7 +130,6 @@ pub(crate) async fn handle_pairing(
         s.add_log(format!(
             "[Pairing] Rejected: pairing phase {phase:?} is mid-flight — complete or timeout first (audit finding #6)"
         ));
-        s.fail_pairing();
         return r#"{"status":"error","reason":"Pairing already in progress"}"#
             .to_string()
             .into_bytes();
@@ -143,7 +139,6 @@ pub(crate) async fn handle_pairing(
             "[Pairing] Rejected: SAS verification already in progress. Complete or timeout first."
                 .to_string(),
         );
-        s.fail_pairing();
         return r#"{"status":"error","reason":"Pairing already in progress"}"#
             .to_string()
             .into_bytes();
@@ -291,13 +286,31 @@ pub(crate) async fn handle_pairing(
             .to_string()
             .into_bytes();
     }
-    if client_x25519_pk.len() != 32 {
+    if client_pk.len() != core_crypto::crypto::MLKEM768_PUBLIC_KEY_BYTES {
+        s.add_log(format!(
+            "[Pairing] Rejected: invalid client ML-KEM-768 public key length: expected {}, got {}",
+            core_crypto::crypto::MLKEM768_PUBLIC_KEY_BYTES,
+            client_pk.len()
+        ));
+        s.fail_pairing();
+        return r#"{"status":"error","reason":"Invalid client ML-KEM public key length"}"#
+            .to_string()
+            .into_bytes();
+    }
+    let Ok(x25519_arr) = <[u8; 32]>::try_from(client_x25519_pk.as_slice()) else {
         s.add_log(format!(
             "[Pairing] Rejected: invalid client X25519 public key length: expected 32, got {}",
             client_x25519_pk.len()
         ));
         s.fail_pairing();
         return r#"{"status":"error","reason":"Invalid client X25519 public key length"}"#
+            .to_string()
+            .into_bytes();
+    };
+    if core_crypto::crypto::kem::is_low_order_x25519_point(&x25519_arr) {
+        s.add_log("[Pairing] Rejected: client X25519 public key is a low-order point".to_string());
+        s.fail_pairing();
+        return r#"{"status":"error","reason":"Invalid client X25519 public key"}"#
             .to_string()
             .into_bytes();
     }
@@ -451,4 +464,31 @@ pub(crate) async fn handle_pairing(
     r#"{"status":"error","reason":"Decapsulation failed"}"#
         .to_string()
         .into_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn rejected_pairing_while_sas_pending_does_not_clobber_active_session() {
+        let state = Arc::new(AppState::default());
+        state.begin_pairing_attempt();
+        state.set_sas_code("123456".to_string());
+        state.set_pending_session_key(SecureString::new("deadbeef".to_string()));
+        state.promote_to_sas_pending();
+
+        let resp = handle_pairing(
+            b"{}".to_vec(),
+            None,
+            "attacker-endpoint-id".to_string(),
+            state.clone(),
+        )
+        .await;
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(resp_str.contains("Pairing already in progress"));
+        assert_eq!(state.pairing_phase(), PairingPhase::SasPending);
+        assert!(state.is_pairing_pending());
+        assert_eq!(state.get_sas_code(), "123456");
+    }
 }

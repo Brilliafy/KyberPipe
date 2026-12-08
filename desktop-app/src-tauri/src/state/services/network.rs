@@ -54,13 +54,6 @@ impl NetworkService {
         n.connection.method = method;
         n.connection.color = color;
     }
-    #[allow(dead_code)] // network API surface
-    pub fn take_tor_child(&self) -> Option<std::process::Child> {
-        lock_state(&self.inner).tor_child.take()
-    }
-    pub fn set_tor_child(&self, child: std::process::Child) {
-        lock_state(&self.inner).tor_child = Some(child);
-    }
     pub fn merge_mesh_crdt(&self, incoming: core_crypto::crypto::LwwRegisterCRDT<String>) -> bool {
         lock_state(&self.inner).mesh_crdt.merge(incoming)
     }

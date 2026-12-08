@@ -246,7 +246,10 @@ fun NotificationsTab(
                                 )
                                 Spacer(modifier = Modifier.height(4.dp))
                                 Text(
-                                    text = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault()).format(java.util.Date(record.timestamp)),
+                                    text = java.text.SimpleDateFormat(
+                                        "HH:mm:ss",
+                                        androidx.compose.ui.platform.LocalLocale.current.platformLocale
+                                    ).format(java.util.Date(record.timestamp)),
                                     fontSize = 10.sp,
                                     color = colors.onSurface.copy(alpha = 0.4f),
                                     modifier = Modifier.align(Alignment.End)

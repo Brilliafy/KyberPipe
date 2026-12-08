@@ -6,7 +6,7 @@
 //! module and cannot drift from the endpoint code that consumes it.
 
 use crate::error::KyberError;
-use quinn::{RecvStream, SendStream};
+use iroh::endpoint::{RecvStream, SendStream};
 use tokio::io::AsyncReadExt;
 
 /// Stream type identifiers for multiplexed QUIC application protocol
@@ -18,6 +18,9 @@ pub const STREAM_UNPAIR: u8 = 0x05;
 pub const STREAM_REKEY_ACK: u8 = 0x06;
 pub const STREAM_SMS: u8 = 0x07;
 pub const STREAM_FILE: u8 = 0x08;
+pub const STREAM_RELAY_FORWARD: u8 = 0x09;
+pub const STREAM_CANDIDATES: u8 = 0x0A;
+pub const STREAM_RELAY_DELIVER: u8 = 0x0B;
 
 /// Maximum message body size (1 MB) — clipboard/media payloads
 pub const MAX_MESSAGE_SIZE: usize = 1024 * 1024;

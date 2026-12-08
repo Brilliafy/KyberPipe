@@ -16,10 +16,10 @@ pub mod watermark;
 #[cfg(test)]
 pub(crate) use keys::KEYRING_RATCHET_WATERMARK;
 pub use keys::{
-    decrypt_notifications_data, decrypt_settings_media_field, encrypt_notifications_data,
-    encrypt_settings_media_field, load_pairing_keypair_from_keyring, session_key_from_keyring,
-    snapshot_key_from_keyring, store_pairing_keypair_to_keyring, store_session_key_to_keyring,
-    wipe_keyring_entries, SETTINGS_MEDIA_WRAP_MARKER,
+    SETTINGS_MEDIA_WRAP_MARKER, decrypt_notifications_data, decrypt_settings_media_field,
+    encrypt_notifications_data, encrypt_settings_media_field, load_pairing_keypair_from_keyring,
+    session_key_from_keyring, snapshot_key_from_keyring, store_pairing_keypair_to_keyring,
+    store_session_key_to_keyring, wipe_keyring_entries,
 };
 pub use snapshot_store::{
     clear_ratchet_store, persist_all_ratchet_sessions, remove_ratchet_session_for_peer,
@@ -141,7 +141,7 @@ mod tests {
             let _ = std::fs::remove_file(dir.join("ratchet_sessions.json.tmp"));
             let _ = std::fs::remove_file(dir.join("ratchet_watermarks.json"));
             let _ = keyring::Entry::new("kyberpipe", KEYRING_RATCHET_WATERMARK)
-                .and_then(|e| e.delete_password());
+                .and_then(|e| e.delete_credential());
         };
         cleanup();
 
@@ -261,7 +261,7 @@ mod keyring_watermark_tests {
             return;
         }
         let _ =
-            keyring::Entry::new("kyberpipe", "watermark_probe").and_then(|e| e.delete_password());
+            keyring::Entry::new("kyberpipe", "watermark_probe").and_then(|e| e.delete_credential());
 
         // Write a watermark via the real persistence path.
         let mut wms = std::collections::HashMap::new();
@@ -291,7 +291,7 @@ mod keyring_watermark_tests {
 
         // Cleanup.
         let _ = keyring::Entry::new("kyberpipe", KEYRING_RATCHET_WATERMARK)
-            .and_then(|e| e.delete_password());
+            .and_then(|e| e.delete_credential());
         let _ = std::fs::remove_file(watermark_path());
     }
 }

@@ -1,7 +1,7 @@
 use crate::error::KyberError;
 use crate::quic_app::MAX_MESSAGE_SIZE;
+use aws_lc_rs::digest::{SHA256, digest};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SensorPacket {
@@ -142,14 +142,14 @@ pub fn safe_decode_packet(data: &[u8]) -> Result<KyberMessage, KyberError> {
     let msg = KyberMessage::from_json(s)?;
     match &msg {
         KyberMessage::Notification(n) => {
-            if let Some(icon) = &n.icon_base64 {
-                if icon.len() > MAX_ICON_BASE64_CHARS {
-                    return Err(KyberError::SerializationError(format!(
-                        "Notification icon too large ({} base64 chars > {})",
-                        icon.len(),
-                        MAX_ICON_BASE64_CHARS
-                    )));
-                }
+            if let Some(icon) = &n.icon_base64
+                && icon.len() > MAX_ICON_BASE64_CHARS
+            {
+                return Err(KyberError::SerializationError(format!(
+                    "Notification icon too large ({} base64 chars > {})",
+                    icon.len(),
+                    MAX_ICON_BASE64_CHARS
+                )));
             }
         }
         KyberMessage::FileChunk(f) if f.data_base64.len() > MAX_FILE_CHUNK_BASE64_CHARS => {
@@ -174,7 +174,6 @@ pub const MAX_ICON_BASE64_CHARS: usize = 350_000;
 pub const MAX_FILE_CHUNK_BASE64_CHARS: usize = 1_400_000;
 
 pub fn compute_sha256_hex(data: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(data.as_bytes());
-    hex::encode(hasher.finalize())
+    let hash = digest(&SHA256, data.as_bytes());
+    hex::encode(hash.as_ref())
 }

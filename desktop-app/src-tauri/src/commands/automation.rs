@@ -1,66 +1,26 @@
 use crate::executor::{
-    resolve_allowed_fallback_script, run_boa_sandboxed_script, run_fallback_subprocess,
-    ScriptExecutionResult,
+    ScriptExecutionResult, resolve_allowed_fallback_script, run_boa_sandboxed_script,
+    run_fallback_subprocess,
 };
 use crate::state::AppState;
 use core_crypto::packets::SensorPacket;
 use tauri::State;
 
-/// RFC 1918 private networks, link-local, loopback, CGNAT ranges
+/// RFC 1918 private networks, link-local, loopback, CGNAT, NAT64, 6to4 ranges.
 fn is_private_or_restricted(addr: &std::net::IpAddr) -> bool {
-    match addr {
-        std::net::IpAddr::V4(v4) => {
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_multicast()
-                || v4.is_broadcast()
-                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xC0) == 64) // CGNAT 100.64.0.0/10
-                || (v4.octets()[0] & 0xF0 == 240) // Reserved/Class E 240.0.0.0/4
-        }
-        std::net::IpAddr::V6(v6) => {
-            // ::1 (loopback), :: (unspecified), or ff00::/8 (multicast)
-            if *v6 == std::net::Ipv6Addr::LOCALHOST
-                || *v6 == std::net::Ipv6Addr::UNSPECIFIED
-                || v6.is_multicast()
-            {
-                return true;
-            }
-            // Extract and validate IPv4-mapped IPv6 addresses (::ffff:a.b.c.d)
-            if let Some(v4_mapped) = v6.to_ipv4_mapped() {
-                return is_private_or_restricted(&std::net::IpAddr::V4(v4_mapped));
-            }
-            // IPv4-compatible IPv6 (deprecated ::a.b.c.d)
-            if v6.segments()[..6] == [0, 0, 0, 0, 0, 0] {
-                let v4 = std::net::Ipv4Addr::new(
-                    (v6.segments()[6] >> 8) as u8,
-                    (v6.segments()[6] & 0xFF) as u8,
-                    (v6.segments()[7] >> 8) as u8,
-                    (v6.segments()[7] & 0xFF) as u8,
-                );
-                return is_private_or_restricted(&std::net::IpAddr::V4(v4));
-            }
-            // fe80::/10 (link-local)
-            let segments = v6.segments();
-            if segments[0] & 0xFFC0 == 0xFE80 {
-                return true;
-            }
-            // fc00::/7 / fd00::/8 (unique local)
-            if segments[0] & 0xFE00 == 0xFC00 {
-                return true;
-            }
-            // 2001:db8::/32 (documentation)
-            if segments[0] == 0x2001 && segments[1] == 0x0DB8 {
-                return true;
-            }
-            // 100::/64 (discard-only)
-            if segments[0] == 0x0100 && segments[1] == 0 {
-                return true;
-            }
-            false
+    if core_crypto::network::is_disallowed_ip(*addr) {
+        return true;
+    }
+    if let std::net::IpAddr::V6(v6) = addr {
+        let segments = v6.segments();
+        // 2001:db8::/32 (documentation), 100::/64 (discard-only)
+        if (segments[0] == 0x2001 && segments[1] == 0x0DB8)
+            || (segments[0] == 0x0100 && segments[1] == 0)
+        {
+            return true;
         }
     }
+    false
 }
 
 /// Resolve + validate a feed host against the SSRF guard. Returns the
@@ -70,38 +30,41 @@ fn is_private_or_restricted(addr: &std::net::IpAddr) -> bool {
 /// to a private/link-local/metadata target (AUDIT #18).
 fn resolve_feed_endpoint(url: &str) -> Result<(String, u16, String, std::net::SocketAddr), String> {
     let url_str = url.trim();
-    if url_str.contains('\r') || url_str.contains('\n') {
-        return Err("URL contains forbidden CRLF characters".into());
+    if url_str.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("URL contains forbidden whitespace or control characters".into());
     }
-    let https = url_str.starts_with("https://");
-    let http = url_str.starts_with("http://");
-    if !http && !https {
-        return Err("Only HTTP(S) URLs allowed for feed source".into());
+    let parsed = url::Url::parse(url_str).map_err(|e| format!("Invalid HTTPS URL: {e}"))?;
+    if parsed.scheme() != "https" {
+        return Err("Only HTTPS URLs are permitted for automation feed sources".into());
     }
-    let without_proto = url_str
-        .trim_start_matches("https://")
-        .trim_start_matches("http://");
-    let (authority, path) = match without_proto.find('/') {
-        Some(pos) => (&without_proto[..pos], &without_proto[pos..]),
-        None => (without_proto, "/"),
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Feed URL cannot contain embedded credentials".into());
+    }
+    let host_raw = parsed
+        .host_str()
+        .ok_or_else(|| "Feed URL has invalid or missing host".to_string())?;
+    let host = host_raw.trim_start_matches('[').trim_end_matches(']');
+    if host.is_empty() {
+        return Err("Feed URL has invalid or missing host".into());
+    }
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    if port == 0 || (port < 1024 && port != 443) {
+        return Err(format!("Feed port {port} is not permitted"));
+    }
+    let path = match parsed.query() {
+        Some(q) => format!("{}?{q}", parsed.path()),
+        None => parsed.path().to_string(),
     };
-    if authority.is_empty() {
-        return Err("Feed URL has no host".into());
-    }
-    // Support an explicit `host:port` authority.
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((h, p)) if !h.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => {
-            let port: u16 = p.parse().map_err(|_| "Invalid feed port".to_string())?;
-            (h, port)
-        }
-        _ => (authority, if https { 443 } else { 80 }),
+    let lookup_host = if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
     };
-    let addr = format!("{host}:{port}");
-    let socket_addrs: Vec<std::net::SocketAddr> = addr
+    let socket_addrs: Vec<std::net::SocketAddr> = lookup_host
         .parse::<std::net::SocketAddr>()
         .map(|a| vec![a])
         .or_else(|_| {
-            std::net::ToSocketAddrs::to_socket_addrs(&addr)
+            std::net::ToSocketAddrs::to_socket_addrs(&lookup_host)
                 .map(|iter| iter.collect())
                 .map_err(|e| format!("DNS resolution failed: {e}"))
         })?;
@@ -129,51 +92,10 @@ fn resolve_feed_endpoint(url: &str) -> Result<(String, u16, String, std::net::So
 /// Maximum allowed automation feed response body (512 KiB) to prevent memory exhaustion (DoS).
 const MAX_FEED_RESPONSE_BYTES: usize = 512 * 1024;
 
-/// Plaintext HTTP fetch (legacy path, kept for `http://` feeds).
-fn native_http_fetch_plain(
-    host: &str,
-    port: u16,
-    path: &str,
-    addr: std::net::SocketAddr,
-) -> Result<String, String> {
-    use std::io::{Read, Write};
-    use std::net::TcpStream;
-    use std::time::Duration;
-
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
-        .map_err(|e| format!("Connect failed: {e}"))?;
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .map_err(|e| format!("Set read timeout failed: {e}"))?;
-
-    let request = format!(
-        "GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\nUser-Agent: KyberPipe/0.1\r\n\r\n"
-    );
-    stream
-        .write_all(request.as_bytes())
-        .map_err(|e| format!("Write failed: {e}"))?;
-
-    let mut response = Vec::new();
-    (&mut stream)
-        .take((MAX_FEED_RESPONSE_BYTES + 1) as u64)
-        .read_to_end(&mut response)
-        .map_err(|e| format!("Read failed: {e}"))?;
-
-    if response.len() > MAX_FEED_RESPONSE_BYTES {
-        return Err(format!(
-            "Automation feed response exceeded maximum allowed limit of {MAX_FEED_RESPONSE_BYTES} bytes"
-        ));
-    }
-
-    extract_http_body(&response)
-}
-
-/// HTTPS feed fetch with REAL certificate validation (audit F17 fix). The
-/// legacy path rejected `https://` outright, leaving the feed plaintext-only
-/// and MITM-able on hostile networks. This path performs the rustls handshake
-/// over the SSRF-validated address (SNI + cert verification against the
-/// hostname; the TCP connect targets the validated IP), then reads the HTTP
-/// response over the encrypted channel.
+/// HTTPS feed fetch with REAL certificate validation (audit F17 fix). Performs
+/// the rustls handshake over the SSRF-validated address (SNI + cert verification
+/// against the hostname; the TCP connect targets the validated IP), then reads
+/// the HTTP response over the encrypted channel.
 fn native_https_fetch(
     host: &str,
     port: u16,
@@ -212,7 +134,7 @@ fn native_https_fetch(
     }
 
     let request = format!(
-        "GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\nUser-Agent: KyberPipe/0.1\r\n\r\n"
+        "GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nAccept-Encoding: identity\r\nConnection: close\r\nUser-Agent: KyberPipe/0.1\r\n\r\n"
     );
     conn.writer()
         .write_all(request.as_bytes())
@@ -279,19 +201,50 @@ fn extract_http_body(response: &[u8]) -> Result<String, String> {
     }
 
     if let Some(body_start) = response_str.find("\r\n\r\n") {
-        Ok(response_str[body_start + 4..].trim().to_string())
+        let headers = &response_str[..body_start];
+        let raw_body = response_str[body_start + 4..].trim();
+        let is_chunked = headers.lines().any(|line| {
+            line.split_once(':').is_some_and(|(name, val)| {
+                name.trim().eq_ignore_ascii_case("transfer-encoding")
+                    && val.to_ascii_lowercase().contains("chunked")
+            })
+        });
+        if is_chunked {
+            decode_chunked_body(raw_body)
+        } else {
+            Ok(raw_body.to_string())
+        }
     } else {
         Err("No HTTP body found in response".into())
     }
 }
 
+fn decode_chunked_body(raw: &str) -> Result<String, String> {
+    let mut out = String::new();
+    let mut rest = raw;
+    while !rest.is_empty() {
+        let (size_line, after_line) = match rest.split_once("\r\n") {
+            Some(parts) => parts,
+            None => return Err("Malformed chunked HTTP response".into()),
+        };
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| "Invalid chunk size in HTTP response".to_string())?;
+        if size == 0 {
+            return Ok(out.trim().to_string());
+        }
+        if after_line.len() < size + 2 {
+            return Err("Truncated chunked HTTP response".into());
+        }
+        out.push_str(&after_line[..size]);
+        rest = &after_line[size + 2..];
+    }
+    Ok(out.trim().to_string())
+}
+
 fn native_http_fetch(url: &str) -> Result<String, String> {
     let (host, port, path, addr) = resolve_feed_endpoint(url)?;
-    if url.trim().starts_with("https://") {
-        native_https_fetch(&host, port, &path, addr)
-    } else {
-        native_http_fetch_plain(&host, port, &path, addr)
-    }
+    native_https_fetch(&host, port, &path, addr)
 }
 
 /// AUDIT F22: the `is_sandboxed` flag is GONE — both branches previously ran
@@ -311,23 +264,31 @@ pub async fn execute_boa_script(
     crate::commands::gate_tier2("execute_boa_script", &token)?;
     let mut feed_value = String::new();
     if !feed_source_command.trim().is_empty() {
-        state.add_log(format!(
-            "[Automation] Querying feed source: {}",
-            feed_source_command
-        ));
-        feed_value = native_http_fetch(&feed_source_command).unwrap_or_else(|e| {
-            state.add_log(format!("[Automation] Feed fetch failed: {e}"));
-            String::new()
-        });
-        // AUDIT #18: NEVER log the feed BODY — a user pointing a feed at an
-        // authenticated endpoint could leak credentials/tokens into the in-app
-        // log pane. Log only the URL host and the body length.
+        let tor_active = state.settings.lock().tor_shield_enabled
+            || core_crypto::network::active_tor_proxy_url().is_some();
+        if tor_active {
+            return Err(
+                "External automation feed fetch is blocked while Tor Metadata Shield is enabled to prevent direct IP/DNS leaks"
+                    .into(),
+            );
+        }
         let feed_host = feed_source_command
+            .trim()
             .trim_start_matches("http://")
             .trim_start_matches("https://")
-            .split('/')
+            .split(['/', '?', '#'])
             .next()
-            .unwrap_or("<unknown>");
+            .unwrap_or("<unknown>")
+            .to_string();
+        state.add_log(format!("[Automation] Querying feed host: {feed_host}"));
+        let feed_url = feed_source_command.clone();
+        feed_value = tokio::task::spawn_blocking(move || native_http_fetch(&feed_url))
+            .await
+            .map_err(|e| format!("Feed fetch task failed: {e}"))?
+            .unwrap_or_else(|e| {
+                state.add_log(format!("[Automation] Feed fetch failed: {e}"));
+                String::new()
+            });
         state.add_log(format!(
             "[Automation] Resolved feed data from host {feed_host} ({} bytes)",
             feed_value.len()
@@ -400,8 +361,13 @@ mod tests {
     }
 
     #[test]
-    fn test_resolve_feed_endpoint_rejects_crlf() {
+    fn test_resolve_feed_endpoint_rejects_crlf_and_plaintext_http() {
         assert!(resolve_feed_endpoint("https://example.com/api\r\nHost: evil.com").is_err());
-        assert!(resolve_feed_endpoint("http://example.com/api\nHost: evil.com").is_err());
+        assert!(resolve_feed_endpoint("https://example.com/api\nHost: evil.com").is_err());
+        assert!(resolve_feed_endpoint("https://example.com/api HTTP/1.1").is_err());
+        assert!(resolve_feed_endpoint("http://example.com/api").is_err());
+        assert!(resolve_feed_endpoint("https://[::1]:443/api").is_err());
+        assert!(resolve_feed_endpoint("https://[64:ff9b::127.0.0.1]:443/api").is_err());
+        assert!(resolve_feed_endpoint("https://1.1.1.1:22/api").is_err());
     }
 }

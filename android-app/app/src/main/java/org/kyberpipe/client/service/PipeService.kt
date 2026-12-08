@@ -159,6 +159,9 @@ class PipeService : Service() {
      * Shared with the single poll engine (audit finding #8).
      */
     companion object {
+        const val ACTION_PUSH_TO_WAKE = "org.kyberpipe.client.ACTION_PUSH_TO_WAKE"
+        const val EXTRA_WAKE_SOURCE = "wake_source"
+
         @JvmStatic
         fun persistRatchetSnapshotWrapped(
             settings: org.kyberpipe.client.utils.SettingsManager,
@@ -257,32 +260,57 @@ class PipeService : Service() {
             startSyncEngine()
             return START_STICKY
         }
-        if (intent?.action == "ACTION_DOZE_PING") {
+        if (intent.action == ACTION_PUSH_TO_WAKE) {
+            val source = intent.getStringExtra(EXTRA_WAKE_SOURCE) ?: "push"
+            Log.i("KyberpipeService", "Push-to-Wake trigger received ($source) — performing 1-RTT wake sync")
+            val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
+            acquireWakeLock(powerManager)
+            serviceScope.launch {
+                try {
+                    val settings = org.kyberpipe.client.utils.SettingsManager(this@PipeService)
+                    val target = settings.pairedEndpointId
+                    if (target.isNotEmpty()) {
+                        org.kyberpipe.client.PairingManager.connectMeshPeer(
+                            endpointId = target,
+                            relayUrl = settings.pairedRelayUrl.ifEmpty { null },
+                            directAddrs = emptyList(),
+                            context = this@PipeService,
+                        )
+                    }
+                    KyberPipePollEngine.recordActivity()
+                    delay(1_500L)
+                    if (!settings.alwaysOnLowLatency && !powerManager.isInteractive) {
+                        try {
+                            uniffi.core_crypto.meshPauseForDoze()
+                        } catch (_: Exception) {}
+                    }
+                } catch (e: Exception) {
+                    Log.e("KyberpipeService", "Push-to-Wake sync failed: ${e.message}")
+                } finally {
+                    releaseWakeLock()
+                }
+            }
+        } else if (intent.action == "ACTION_DOZE_PING") {
             Log.d("KyberpipeService", "Doze Mode alarm wakeup ping triggered.")
             val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
             acquireWakeLock(powerManager)
             serviceScope.launch {
                 try {
-                    // AUDIT FINDING #25: this was a FAKE keepalive — it slept 5s
-                    // and logged "QUIC keepalive sent" without touching the
-                    // bridge, so Doze could suspend the real poll loop and the
-                    // keepalive did nothing. Now it performs an ACTUAL bridge
-                    // heartbeat: `quicBridgeTouch` pokes the live QUIC
-                    // connection (and the reconnect machinery re-establishes it
-                    // if Doze dropped it). The 5s hold keeps the wake lock
-                    // across the touch so the bridge actually completes.
-                    try {
-                        uniffi.core_crypto.quicBridgeTouch()
-                        Log.i("KyberpipeService", "Doze heartbeat: QUIC bridge touched")
-                    } catch (e: Exception) {
-                        // The bridge may be down after Doze — the touch failure
-                        // is expected and the next poll reconnects.
-                        Log.d("KyberpipeService", "Doze heartbeat: bridge touch failed: ${e.message}")
+                    val settings = org.kyberpipe.client.utils.SettingsManager(this@PipeService)
+                    if (settings.alwaysOnLowLatency || powerManager.isInteractive) {
+                        try {
+                            uniffi.core_crypto.quicBridgeTouch()
+                            Log.i("KyberpipeService", "Doze heartbeat: mesh bridge touched")
+                        } catch (e: Exception) {
+                            Log.d("KyberpipeService", "Doze heartbeat: bridge touch failed: ${e.message}")
+                        }
+                    } else {
+                        try {
+                            uniffi.core_crypto.meshPauseForDoze()
+                        } catch (_: Exception) {}
                     }
-                    delay(5000)
-                    // Reschedule next heartbeat to keep the loop alive.
-                    // Without this, the heartbeat fires exactly once and dies.
-                    scheduleAlarm(300_000L)
+                    delay(1_000L)
+                    scheduleAlarm(if (settings.alwaysOnLowLatency) 300_000L else 900_000L)
                 } catch (e: Exception) {
                     Log.e("KyberpipeService", "Heartbeat I/O failed: ${e.message}")
                 } finally {

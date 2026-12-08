@@ -16,7 +16,7 @@ class KyberPipeNautilusMenu(GObject.GObject, Nautilus.MenuProvider):
             if parsed.scheme == 'file':
                 paths.append(unquote(parsed.path))
         if paths:
-            subprocess.Popen(['kyberpipe', 'send-file'] + paths)
+            subprocess.Popen(['kyberpipe', 'send-file', '--'] + paths)
 
     def get_file_items(self, files):
         if not files:

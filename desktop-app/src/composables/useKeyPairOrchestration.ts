@@ -32,7 +32,7 @@ export function useKeyPairOrchestration(deps: KeyPairOrchestrationDeps) {
       });
       const config = await invoke<Record<string, unknown>>("get_pairing_config", {
         hostPkHex: keyPair.value.mlkem_pk_hex,
-        wireguardPkHex: keyPair.value.x25519_pk_hex,
+        hostX25519PkHex: keyPair.value.x25519_pk_hex,
         token,
       });
       pairingConfigJson.value = JSON.stringify(config);

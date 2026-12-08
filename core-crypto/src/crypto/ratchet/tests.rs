@@ -8,7 +8,7 @@
 //! decapsulated with a fresh, never-exchanged ratchet keypair.
 
 use super::state::DoubleRatchetState;
-use crate::crypto::{generate_hybrid_keypair, HybridKeyPair};
+use crate::crypto::{HybridKeyPair, generate_hybrid_keypair};
 
 /// Build two interoperating ratchets. Each side uses its OWN pairing keypair as
 /// the initial DH identity and the peer's public halves as `peer_*` keys — the
@@ -176,10 +176,10 @@ fn rekey_survives_out_of_order_delivery_at_boundary() {
     // flight (seq 101, 102 — sent before alice committed, delivered late).
     let post0 = alice.ratchet_encrypt(b"post0".as_ref()).expect("post0"); // gen 1, seq 0
     let post1 = alice.ratchet_encrypt(b"post1".as_ref()).expect("post1"); // gen 1, seq 1
-                                                                          // Old-generation in-flight messages (encrypted by bob's perspective is
-                                                                          // alice's gen 0 — but alice is now gen 1; the "old" messages are the ones
-                                                                          // bob would send, which is a different chain. To exercise audit #2 we must
-                                                                          // deliver the NEW-gen messages out of order, so deliver post1 first.)
+    // Old-generation in-flight messages (encrypted by bob's perspective is
+    // alice's gen 0 — but alice is now gen 1; the "old" messages are the ones
+    // bob would send, which is a different chain. To exercise audit #2 we must
+    // deliver the NEW-gen messages out of order, so deliver post1 first.)
 
     // BOB receives the FIRST new-generation message as seq 1 (seq 0 lost/delayed):
     // the pending-chain fallback must anchor at position 0, not at bob's
@@ -1719,11 +1719,10 @@ proptest::proptest! {
                     )
                     .expect("send side decrypts the peer's ack");
                 let decoded = crate::packets::safe_decode_packet(&pt).unwrap();
-                if let crate::packets::KyberMessage::RekeyAck { seq } = decoded {
-                    if !send_side.rekey_pending_confirm_queue.is_empty() {
+                if let crate::packets::KyberMessage::RekeyAck { seq } = decoded
+                    && !send_side.rekey_pending_confirm_queue.is_empty() {
                         assert!(send_side.process_rekey_ack(seq), "ack must commit");
                     }
-                }
             }
         }
 

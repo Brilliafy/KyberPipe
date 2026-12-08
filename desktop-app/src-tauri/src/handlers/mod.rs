@@ -17,7 +17,7 @@ mod wire_format_tests;
 pub(crate) use clipboard::handle_clipboard;
 pub(crate) use file::handle_file;
 pub(crate) use media::handle_media;
-pub(crate) use pairing::{handle_pairing, DESKTOP_SESSION_KEY_HANDLE};
+pub(crate) use pairing::{DESKTOP_SESSION_KEY_HANDLE, handle_pairing};
 #[cfg(test)]
 pub(crate) use poll::FORCE_EMPTY_CLIPBOARD;
 pub(crate) use poll::{
@@ -40,16 +40,16 @@ pub(crate) static IS_SESSION_KEY_AUTHENTICATED: std::sync::atomic::AtomicBool =
 pub(crate) fn decrypt_json_payload(body: &[u8], peer_id: &str) -> Option<String> {
     let json: serde_json::Value = serde_json::from_slice(body).ok()?;
 
-    if !peer_id.is_empty() {
-        if let Some(enc) = json.get("encrypted_ratchet") {
-            let tlv_b64 = enc.get("tlv_b64").and_then(|v| v.as_str())?;
-            let bin =
-                base64::Engine::decode(&base64::engine::general_purpose::STANDARD, tlv_b64).ok()?;
-            match core_crypto::ratchet_decrypt_message_binary(peer_id.to_string(), bin) {
-                Ok(pt) => return String::from_utf8(pt).ok(),
-                Err(e) => {
-                    tracing::warn!("[Wire] Ratchet binary decrypt failed for {peer_id}: {e}")
-                }
+    if !peer_id.is_empty()
+        && let Some(enc) = json.get("encrypted_ratchet")
+    {
+        let tlv_b64 = enc.get("tlv_b64").and_then(|v| v.as_str())?;
+        let bin =
+            base64::Engine::decode(&base64::engine::general_purpose::STANDARD, tlv_b64).ok()?;
+        match core_crypto::ratchet_decrypt_message_binary(peer_id.to_string(), bin) {
+            Ok(pt) => return String::from_utf8(pt).ok(),
+            Err(e) => {
+                tracing::warn!("[Wire] Ratchet binary decrypt failed for {peer_id}: {e}")
             }
         }
     }

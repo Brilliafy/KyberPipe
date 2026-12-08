@@ -54,28 +54,41 @@ class SettingsManager(context: Context) : org.kyberpipe.client.service.PollSetti
         get() = securePrefs.getBoolean("is_paired", false)
         set(value) = securePrefs.edit().putBoolean("is_paired", value).apply()
 
-    var pairedHostIp: String
-        get() = securePrefs.getString("paired_host_ip", "") ?: ""
-        set(value) = securePrefs.edit().putString("paired_host_ip", value).apply()
+    var meshSecretKeyHex: String
+        get() = securePrefs.getString("mesh_secret_key_hex", "") ?: ""
+        set(value) = securePrefs.edit().putString("mesh_secret_key_hex", value).apply()
+
+    var meshEndpointId: String
+        get() = securePrefs.getString("mesh_endpoint_id", "") ?: ""
+        set(value) = securePrefs.edit().putString("mesh_endpoint_id", value).apply()
+
+    var pairedEndpointId: String
+        get() = securePrefs.getString("paired_endpoint_id", "") ?: ""
+        set(value) = securePrefs.edit().putString("paired_endpoint_id", value).apply()
+
+    var pendingEndpointId: String
+        get() = securePrefs.getString("pending_endpoint_id", "") ?: ""
+        set(value) = securePrefs.edit().putString("pending_endpoint_id", value).apply()
+
+    var pairedRelayUrl: String
+        get() = securePrefs.getString("paired_relay_url", "") ?: ""
+        set(value) = securePrefs.edit().putString("paired_relay_url", value).apply()
+
+    var pendingRelayUrl: String
+        get() = securePrefs.getString("pending_relay_url", "") ?: ""
+        set(value) = securePrefs.edit().putString("pending_relay_url", value).apply()
+
+    var pairedDirectHint: String
+        get() = securePrefs.getString("paired_direct_hint", "") ?: ""
+        set(value) = securePrefs.edit().putString("paired_direct_hint", value).apply()
+
+    var pendingDirectHint: String
+        get() = securePrefs.getString("pending_direct_hint", "") ?: ""
+        set(value) = securePrefs.edit().putString("pending_direct_hint", value).apply()
+
     var peerRatchetIdentity: String
         get() = securePrefs.getString("peer_ratchet_identity", "") ?: ""
         set(value) = securePrefs.edit().putString("peer_ratchet_identity", value).apply()
-
-    /// The PAIRED desktop's ML-DSA beacon signing public key (hex), persisted
-    /// from the QR at pairing (audit finding #5). The mDNS listener rejects any
-    /// LAN beacon whose embedded signing key is not this key, so an attacker
-    /// cannot forge a beacon that looks like the paired desktop. Empty when the
-    /// QR predates the field (beacons are then hints only — never applied).
-    var pairedBeaconSigningKey: String
-        get() = securePrefs.getString("paired_beacon_signing_key", "") ?: ""
-        set(value) = securePrefs.edit().putString("paired_beacon_signing_key", value).apply()
-
-    /// Server TLS certificate pin (64-char hex SHA-256). Stored ONLY after the
-    /// user confirms the SAS out-of-band — never on first connect (TOFU MitM
-    /// hazard).
-    var serverCertPin: String
-        get() = securePrefs.getString("server_cert_pin", "") ?: ""
-        set(value) = securePrefs.edit().putString("server_cert_pin", value).apply()
 
     /// Base64-encoded encrypted ratchet snapshot for persistence across restarts
     /// (exported via ratchetExportSession and wrapped by the app).
@@ -90,6 +103,12 @@ class SettingsManager(context: Context) : org.kyberpipe.client.service.PollSetti
         get() = securePrefs.getString("ratchet_snapshot_key", "") ?: ""
         set(value) = securePrefs.edit().putString("ratchet_snapshot_key", value).apply()
 
+    /// 32-byte key (hex) stored in Keystore-backed EncryptedSharedPreferences
+    /// for AES-256-GCM encryption of local persisted notification history.
+    var notificationStoreKey: String
+        get() = securePrefs.getString("notification_store_key", "") ?: ""
+        set(value) = securePrefs.edit().putString("notification_store_key", value).apply()
+
     /// Monotonic ratchet rollback high-water mark, one entry per peer
     /// (audit #2 follow-up). JSON shape: `{ "<peer>": [epoch, gen, send, recv] }`
     /// mirroring the core-crypto `RatchetWatermark` record. Kept in
@@ -101,26 +120,6 @@ class SettingsManager(context: Context) : org.kyberpipe.client.service.PollSetti
     var ratchetWatermarkJson: String
         get() = securePrefs.getString("ratchet_watermark_json", "") ?: ""
         set(value) = securePrefs.edit().putString("ratchet_watermark_json", value).apply()
-
-    /// Per-install client identity certificate (DER, base64) generated at
-    /// pairing time. Presented on every post-pairing QUIC connection so the
-    /// desktop authorizes this device by certificate hash — never by IP
-    /// (audit finding #8).
-    var clientIdentityCert: String
-        get() = securePrefs.getString("client_identity_cert", "") ?: ""
-        set(value) = securePrefs.edit().putString("client_identity_cert", value).apply()
-
-    /// Per-install client identity private key (DER PKCS#8, base64). Stored in
-    /// EncryptedSharedPreferences (Android Keystore-backed AES-256-GCM).
-    var clientIdentityKey: String
-        get() = securePrefs.getString("client_identity_key", "") ?: ""
-        set(value) = securePrefs.edit().putString("client_identity_key", value).apply()
-
-    /// SHA-256 (hex) fingerprint of the client identity certificate — the
-    /// value echoed to the desktop during pairing so it pins OUR identity.
-    var clientIdentityCertHash: String
-        get() = securePrefs.getString("client_identity_cert_hash", "") ?: ""
-        set(value) = securePrefs.edit().putString("client_identity_cert_hash", value).apply()
 
     /// The QR pairing nonce issued by the desktop for THIS pairing attempt.
     /// Echoed in the pairing payload so the server can reject blind races from
@@ -136,13 +135,6 @@ class SettingsManager(context: Context) : org.kyberpipe.client.service.PollSetti
     override var pendingPairingConfirmation: Boolean
         get() = securePrefs.getBoolean("pending_pairing_confirmation", false)
         set(value) = securePrefs.edit().putBoolean("pending_pairing_confirmation", value).apply()
-
-    /// Server cert hash bound to the pairing QR (audit finding #15). Prefer it
-    /// over runtime capture when the QR carries it; bootstrap QUIC connects use
-    /// it to pin the server certificate during pairing.
-    var pendingServerCertHash: String
-        get() = securePrefs.getString("pending_server_cert_hash", "") ?: ""
-        set(value) = securePrefs.edit().putString("pending_server_cert_hash", value).apply()
 
 
     // ── Forwarding consent gates (encrypted; audit finding #14) ──
@@ -186,17 +178,53 @@ class SettingsManager(context: Context) : org.kyberpipe.client.service.PollSetti
         get() = prefs.getString("paired_device_picture", "") ?: ""
         set(value) = prefs.edit().putString("paired_device_picture", value).apply()
 
-    var ddnsHostname: String
-        get() = prefs.getString("ddns_hostname", "") ?: ""
-        set(value) = prefs.edit().putString("ddns_hostname", value).apply()
+    var directP2pEnabled: Boolean
+        get() = if (securePrefs.contains("direct_p2p_enabled")) {
+            securePrefs.getBoolean("direct_p2p_enabled", true)
+        } else {
+            prefs.getBoolean("direct_p2p_enabled", true)
+        }
+        set(value) {
+            securePrefs.edit().putBoolean("direct_p2p_enabled", value).apply()
+            prefs.edit().remove("direct_p2p_enabled").apply()
+        }
 
-    var enableUpnp: Boolean
-        get() = prefs.getBoolean("enable_upnp", false)
-        set(value) = prefs.edit().putBoolean("enable_upnp", value).apply()
+    var torShieldEnabled: Boolean
+        get() = if (securePrefs.contains("tor_shield_enabled")) {
+            securePrefs.getBoolean("tor_shield_enabled", false)
+        } else {
+            prefs.getBoolean("tor_shield_enabled", false)
+        }
+        set(value) {
+            securePrefs.edit().putBoolean("tor_shield_enabled", value).apply()
+            prefs.edit().remove("tor_shield_enabled").apply()
+        }
 
-    var enableDdns: Boolean
-        get() = prefs.getBoolean("enable_ddns", false)
-        set(value) = prefs.edit().putBoolean("enable_ddns", value).apply()
+    var alwaysOnLowLatency: Boolean
+        get() = prefs.getBoolean("always_on_low_latency", false)
+        set(value) = prefs.edit().putBoolean("always_on_low_latency", value).apply()
+
+    var customRelayUrl: String
+        get() = if (securePrefs.contains("custom_relay_url")) {
+            securePrefs.getString("custom_relay_url", "") ?: ""
+        } else {
+            prefs.getString("custom_relay_url", "") ?: ""
+        }
+        set(value) {
+            securePrefs.edit().putString("custom_relay_url", value).apply()
+            prefs.edit().remove("custom_relay_url").apply()
+        }
+
+    var personalRelayEndpointId: String
+        get() = if (securePrefs.contains("personal_relay_endpoint_id")) {
+            securePrefs.getString("personal_relay_endpoint_id", "") ?: ""
+        } else {
+            prefs.getString("personal_relay_endpoint_id", "") ?: ""
+        }
+        set(value) {
+            securePrefs.edit().putString("personal_relay_endpoint_id", value).apply()
+            prefs.edit().remove("personal_relay_endpoint_id").apply()
+        }
 
     var fileAccessGrantedPhone: Boolean
         get() = prefs.getBoolean("file_access_granted_phone", false)
@@ -232,10 +260,6 @@ class SettingsManager(context: Context) : org.kyberpipe.client.service.PollSetti
         }
         set(value) = prefs.edit().putBoolean("amoled_mode", value).apply()
 
-    var pathwayOrder: String
-        get() = prefs.getString("pathway_order", "mdns_lan,wireguard_wan") ?: "mdns_lan,wireguard_wan"
-        set(value) = prefs.edit().putString("pathway_order", value).apply()
-
     var purgeDays: Int
         get() = prefs.getInt("purge_days", 7)
         set(value) = prefs.edit().putInt("purge_days", value).apply()
@@ -251,6 +275,6 @@ class SettingsManager(context: Context) : org.kyberpipe.client.service.PollSetti
 
     /// Media playback control policy from paired PC: "always_allow", "ask_first", "disabled"
     var mediaControlPolicy: String
-        get() = prefs.getString("media_control_policy", "always_allow") ?: "always_allow"
+        get() = prefs.getString("media_control_policy", "ask_first") ?: "ask_first"
         set(value) = prefs.edit().putString("media_control_policy", value).apply()
 }

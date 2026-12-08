@@ -1,9 +1,9 @@
-use super::super::{decapsulate_hybrid, decrypt_chacha20, KyberError};
+use super::super::{KyberError, decapsulate_hybrid, decrypt_aead};
 use super::derive::derive_tentative_msg_key;
 use super::resync::{
-    advance_receiving_chain, prune_skip_keys, try_decrypt_with_cached_key, SkipKeyMap,
+    SkipKeyMap, advance_receiving_chain, prune_skip_keys, try_decrypt_with_cached_key,
 };
-use super::state::{build_rekey_aad, DoubleRatchetState};
+use super::state::{DoubleRatchetState, build_rekey_aad};
 use hkdf::Hkdf;
 use sha2::Sha256;
 use std::collections::HashMap;
@@ -75,14 +75,13 @@ impl DoubleRatchetState {
         // decrypted with the retained previous receiving chain.
         if nonce_gen == self.previous_recv_gen.unwrap_or(u32::MAX)
             && self.previous_recv_chain_key.is_some()
-        {
-            if let Some((pt, _from_cache)) =
+            && let Some((pt, _from_cache)) =
                 self.try_decrypt_previous_generation(nonce_gen, seq, nonce, ciphertext, aad)?
-            {
-                return Ok(pt);
-            }
+        {
+            return Ok(pt);
         }
 
+        let aead_alg = self.aead_alg;
         let skip_keys = self
             .skip_message_keys
             .as_mut()
@@ -92,9 +91,9 @@ impl DoubleRatchetState {
         // verify-then-remove helper (AUDIT FINDING #13 + AUDIT #5): the key is
         // consumed ONLY after AEAD verifies — a bit-flipped copy of a
         // legitimate out-of-order message must not permanently consume it.
-        if let Some(plaintext) =
-            try_decrypt_with_cached_key(skip_keys, nonce_gen, seq, nonce, ciphertext, aad)?
-        {
+        if let Some(plaintext) = try_decrypt_with_cached_key(
+            skip_keys, aead_alg, nonce_gen, seq, nonce, ciphertext, aad,
+        )? {
             self.replay_window.record_delivered(nonce_gen, seq);
             return Ok(plaintext);
         }
@@ -109,47 +108,46 @@ impl DoubleRatchetState {
                 // The pending chain is anchored at position 0 (rekey commits reset the
                 // per-generation counters on both sides — audit finding #2), so the
                 // derivation never walks the mutable recv_message_count.
-                if let Some(pending_recv_key) = self.incoming_proposal.receiving_chain_key {
-                    if let Ok(pending_msg_key) =
+                if let Some(pending_recv_key) = self.incoming_proposal.receiving_chain_key
+                    && let Ok(pending_msg_key) =
                         derive_tentative_msg_key(&pending_recv_key, 0, seq, self.max_skip)
+                {
+                    // Verify AEAD with AAD — capture plaintext in single pass
+                    if let Ok(plaintext) =
+                        decrypt_aead(self.aead_alg, &pending_msg_key, nonce, ciphertext, aad)
                     {
-                        // Verify AEAD with AAD — capture plaintext in single pass
-                        if let Ok(plaintext) =
-                            decrypt_chacha20(&pending_msg_key, nonce, ciphertext, aad)
-                        {
-                            // AUDIT #7: this non-rekey path must apply the SAME
-                            // race/outgoing bookkeeping as the rekey-aware path
-                            // — committing the peer's proposal while our own
-                            // stale outgoing proposal stays live leaves dead
-                            // rekey traffic on the wire and occupies the slot.
-                            self.commit_pending_rekey_with_race_resolution();
-                            // After the commit the receiving chain is the pending chain
-                            // at position 0 with recv_message_count reset to 0.
-                            let (next_ck, new_skip) = advance_receiving_chain(
-                                &self.recv.key,
-                                0,
-                                seq,
-                                self.ratchet_generation,
-                                self.max_skip,
-                            )?;
-                            self.recv.key = next_ck;
-                            self.recv.message_count = seq + 1;
-                            let store = self.skip_message_keys.get_or_insert_with(HashMap::new);
-                            for (k, v) in new_skip {
-                                store.insert(k, v);
-                            }
-                            prune_skip_keys(store, self.ratchet_generation, self.max_skip * 2);
-                            self.replay_window
-                                .record_delivered(self.ratchet_generation, seq);
-                            return Ok(plaintext);
+                        // AUDIT #7: this non-rekey path must apply the SAME
+                        // race/outgoing bookkeeping as the rekey-aware path
+                        // — committing the peer's proposal while our own
+                        // stale outgoing proposal stays live leaves dead
+                        // rekey traffic on the wire and occupies the slot.
+                        self.commit_pending_rekey_with_race_resolution();
+                        // After the commit the receiving chain is the pending chain
+                        // at position 0 with recv_message_count reset to 0.
+                        let (next_ck, new_skip) = advance_receiving_chain(
+                            &self.recv.key,
+                            0,
+                            seq,
+                            self.ratchet_generation,
+                            self.max_skip,
+                        )?;
+                        self.recv.key = next_ck;
+                        self.recv.message_count = seq + 1;
+                        let store = self.skip_message_keys.get_or_insert_with(HashMap::new);
+                        for (k, v) in new_skip {
+                            store.insert(k, v);
                         }
+                        prune_skip_keys(store, self.ratchet_generation, self.max_skip * 2);
+                        self.replay_window
+                            .record_delivered(self.ratchet_generation, seq);
+                        return Ok(plaintext);
                     }
-                    // Transient AEAD failure on the pending chain MUST NOT roll the
-                    // proposal back (audit finding #2): the pending proposal stays
-                    // until either it authenticates or the session is explicitly
-                    // resynced. Rolling it back on a single out-of-order arrival
-                    // converts a transient reordering into permanent desync.
                 }
+                // Transient AEAD failure on the pending chain MUST NOT roll the
+                // proposal back (audit finding #2): the pending proposal stays
+                // until either it authenticates or the session is explicitly
+                // resynced. Rolling it back on a single out-of-order arrival
+                // converts a transient reordering into permanent desync.
                 Err(first_err)
             }
         }
@@ -208,7 +206,7 @@ impl DoubleRatchetState {
         hk.expand(b"kyberpipe-next-chain", &mut *next_ck)
             .map_err(|e| KyberError::CryptoError(e.to_string()))?;
 
-        let plaintext = decrypt_chacha20(&target_msg_key, nonce, ciphertext, aad)?;
+        let plaintext = decrypt_aead(self.aead_alg, &target_msg_key, nonce, ciphertext, aad)?;
 
         // AEAD verified — COMMIT state
         self.recv.key = *next_ck;
@@ -221,7 +219,7 @@ impl DoubleRatchetState {
             .saturating_sub((self.max_skip * 2) as u64);
         self.replay_window
             .seen
-            .retain(|&(gen, s)| gen == self.ratchet_generation && s >= lower_bound);
+            .retain(|&(generation, s)| generation == self.ratchet_generation && s >= lower_bound);
         // NOTE: no cross-space rekey queue mutation here. The confirm queue holds
         // OUR OWN send-space carrier seqs; this receive-space seq is on a different
         // chain. Confirmations happen only via the explicit RekeyAck protocol.
@@ -270,17 +268,15 @@ impl DoubleRatchetState {
         // decrypted with the retained previous receiving chain.
         if nonce_gen == self.previous_recv_gen.unwrap_or(u32::MAX)
             && self.previous_recv_chain_key.is_some()
-        {
-            if let Some((pt, from_cache)) =
+            && let Some((pt, from_cache)) =
                 self.try_decrypt_previous_generation(nonce_gen, seq, nonce, ciphertext, &aad)?
-            {
-                let outcome = if from_cache {
-                    DecryptOutcome::Skipped
-                } else {
-                    DecryptOutcome::Committed
-                };
-                return Ok((pt, outcome));
-            }
+        {
+            let outcome = if from_cache {
+                DecryptOutcome::Skipped
+            } else {
+                DecryptOutcome::Committed
+            };
+            return Ok((pt, outcome));
         }
 
         // Phase 1: Tentatively derive the INCOMING proposal from the rekey
@@ -413,15 +409,16 @@ impl DoubleRatchetState {
         // ONLY after AEAD verifies — a bit-flipped copy of a legitimate
         // out-of-order message must not permanently consume the key and DoS
         // the real message when it arrives.
+        let aead_alg = self.aead_alg;
         let skip_keys = self
             .skip_message_keys
             .as_mut()
             .ok_or_else(|| KyberError::CryptoError("Skip key store already consumed".into()))?;
         // Shared verify-then-remove helper (AUDIT FINDING #13 + AUDIT #5) — the
         // key is consumed only after AEAD verifies.
-        if let Some(plaintext) =
-            try_decrypt_with_cached_key(skip_keys, nonce_gen, seq, nonce, ciphertext, &aad)?
-        {
+        if let Some(plaintext) = try_decrypt_with_cached_key(
+            skip_keys, aead_alg, nonce_gen, seq, nonce, ciphertext, &aad,
+        )? {
             self.replay_window.record_delivered(nonce_gen, seq);
             // Resolve the two-sided rekey race + ACK bookkeeping exactly like
             // the current-chain success path — an out-of-order carrier must be
@@ -467,7 +464,7 @@ impl DoubleRatchetState {
                     {
                         // Single-pass: verify AEAD AND capture plaintext in one call
                         if let Ok(plaintext) =
-                            decrypt_chacha20(&pending_msg_key, nonce, ciphertext, &aad)
+                            decrypt_aead(self.aead_alg, &pending_msg_key, nonce, ciphertext, &aad)
                         {
                             // AEAD verified on pending chain — the peer has already
                             // committed its new generation. Route the commit through

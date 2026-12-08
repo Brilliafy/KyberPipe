@@ -3,6 +3,8 @@ package org.kyberpipe.client.components
 import android.content.Context
 import android.os.Build
 import android.widget.Toast
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.EaseInOutQuart
 import androidx.compose.animation.core.tween
@@ -37,7 +39,6 @@ import org.kyberpipe.client.state.rememberPairingState
 import org.kyberpipe.client.utils.PermissionHelper
 import org.kyberpipe.client.utils.SettingsManager
 import org.kyberpipe.client.utils.bindToWifiNetwork
-import org.kyberpipe.client.utils.onFirewallDropDetected
 import uniffi.core_crypto.*
 import org.json.JSONObject
 
@@ -153,31 +154,16 @@ fun MainScreen(
     LaunchedEffect(Unit) {
         val connectivityManager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
         bindToWifiNetwork(connectivityManager)
-        onFirewallDropDetected = {
-            addLog("[Network] Firewall drop detected — desktop firewall blocking port 9876")
-            connection.onPollUpdate(
-                KyberPipePollEngine.PollUpdate(
-                    connected = false,
-                    status = "DISCONNECTED (Firewall blocked)",
-                    method = "None",
-                    color = "yellow",
-                    isPaired = settings.isPaired,
-                    remoteClipboard = null,
-                    pendingMediaAction = null,
-                    pairingConfirmed = false,
-                )
-            )
-        }
     }
 
-    // mDNS/LAN Beacon Listener (unauthenticated hints only — audit #3).
-    LaunchedEffect(Unit) {
-        connection.beaconListener.start { host ->
-            connection.onBeaconDiscovered(host)
-        }
-    }
-    DisposableEffect(Unit) {
-        onDispose { connection.beaconListener.stop() }
+    // Auto failover & mesh re-evaluation whenever pairing or mesh privacy settings change.
+    LaunchedEffect(
+        settings.isPaired,
+        settings.directP2pEnabled,
+        settings.torShieldEnabled,
+        settings.alwaysOnLowLatency
+    ) {
+        connection.evaluateConnection()
     }
 
     // Load initial deep link config (requires user confirmation — audit #22).
@@ -221,10 +207,7 @@ fun MainScreen(
         notification.startAutoSync(coroutineScope, settings.purgeDays)
     }
 
-    // Auto failover Connection evaluation.
-    LaunchedEffect(connection.lanActive, settings.isPaired) {
-        connection.evaluateConnection()
-    }
+    // (Connection re-evaluation triggered above via pairing/privacy state.)
 
     // ── Single poll loop (audit findings #8/#15/#29) ────────────────────────
     // The poll loop lives in ONE place: KyberPipePollEngine. The foreground
@@ -288,10 +271,6 @@ fun MainScreen(
                             onNavigateToClipboard = { currentTab = TabItem.CLIPBOARD },
                             onNavigateToNotifications = { currentTab = TabItem.NOTIFICATIONS },
                             onNavigateToSettings = { currentTab = TabItem.SETTINGS },
-                            onPairMockDevice = { nodeName ->
-                                pairing.tempPcName = nodeName
-                                pairing.showFirstConnectModal = true
-                            },
                             pairingConfigInput = pairing.pairingConfigInput,
                             onPairingConfigChange = { pairing.pairingConfigInput = it },
                             onTriggerHandshake = { pairing.handlePairingHandshake(coroutineScope) }
@@ -333,10 +312,14 @@ fun MainScreen(
                             onTriggerHandshake = { pairing.handlePairingHandshake(coroutineScope) },
                             onAvatarPickerClick = onAvatarPickerClick,
                             onSaveSettings = { onThemeChanged(settings.themeMode, settings.amoledMode) },
-                            lanActive = connection.lanActive,
-                            wireguardActive = connection.wireguardActive,
-                            onLanToggled = { connection.lanActive = it },
-                            onWireguardToggled = { connection.wireguardActive = it },
+                            meshEndpointId = connection.meshEndpointId,
+                            activePathDescription = connection.activePathDescription,
+                            onApplyMeshSettings = {
+                                coroutineScope.launch(Dispatchers.IO) {
+                                    org.kyberpipe.client.PairingManager.ensureMeshConfigured(context, forceReconfigure = true)
+                                    connection.evaluateConnection()
+                                }
+                            },
                             localLogs = localLogs,
                             onCopyStacktrace = {
                                 val crashLog = activity.getLatestCrashLog()

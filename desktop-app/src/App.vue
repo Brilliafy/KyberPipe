@@ -33,16 +33,15 @@ import PersistentMediaBar from "./components/PersistentMediaBar.vue";
 
 // Modals
 import FlatpakModal from "./components/modals/FlatpakModal.vue";
-import ManualIpModal from "./components/modals/ManualIpModal.vue";
 import SasVerificationModal from "./components/modals/SasVerificationModal.vue";
 import PairingQrModal from "./components/modals/PairingQrModal.vue";
 import FirewallModal from "./components/modals/FirewallModal.vue";
 
 const {
   deviceName, devicePicture, pairedDeviceName, pairedDevicePicture,
-  ddnsHostname, enableUpnp, enableDdns, isPaired,
+  isPaired, directP2pEnabled, torShieldEnabled, personalRelayEnabled, customRelayUrl,
   fileAccessGrantedDesktop, fileAccessGrantedPhone,
-  themeMode, beaconDiscoveryEnabled, loadSettings, saveSettings,
+  themeMode, loadSettings, saveSettings, toggleTorShield,
   currentThemeClass
 } = useSettings();
 
@@ -71,7 +70,11 @@ const currentTab = ref<NavigationTab>("dashboard");
 const pairingQrData = ref("");
 const pairingQrUrl = ref("");
 const showPairingQr = ref(false);
-const showManualIpDialog = ref(false);
+watch(showPairingQr, (open, wasOpen) => {
+  if (!open && wasOpen) {
+    invoke("stop_ondemand_mdns_discovery").catch(() => {});
+  }
+});
 const localMethod = ref("");
 const remoteMethod = ref("");
 const localActive = ref(false);
@@ -132,7 +135,6 @@ const pairingDeps = {
   pairingQrData,
   pairingQrUrl,
   showPairingQr,
-  showManualIpDialog,
   showSasVerification,
   sasCode,
   isConnected,
@@ -148,12 +150,9 @@ const pairingDeps = {
 };
 
 const {
-  manualIpInput,
-  manualPortInput,
   handleCompletePairing,
   handlePairLocally,
   handlePairExternally,
-  submitManualPairing,
   confirmSas,
   rejectSas,
   checkFirewall,
@@ -216,19 +215,6 @@ onMounted(async () => {
   unsubscribeLatency = useHeartbeat(() => {
     currentLatency.value = 0;
   });
-
-  try {
-    const pqcPub = keyPair.value?.mlkem_pk_hex || "";
-    if (pqcPub) {
-      await invoke("register_mdns_service", {
-        serviceName: deviceName.value || "KyberPipe-Desktop",
-        port: 9876,
-        txtData: pqcPub
-      });
-    }
-  } catch (e) {
-    console.error("mDNS registration failed:", e);
-  }
 
   startClipboardSync();
   startBackgroundSync();
@@ -346,26 +332,26 @@ onUnmounted(() => {
             v-else-if="currentTab === 'settings'" 
             :flightRecorderEnabled="flightRecorderEnabled"
             :neuralAnomalyEnabled="neuralAnomalyEnabled"
-            :beaconDiscoveryEnabled="beaconDiscoveryEnabled"
+            :directP2pEnabled="directP2pEnabled"
+            :torShieldEnabled="torShieldEnabled"
+            :personalRelayEnabled="personalRelayEnabled"
+            :customRelayUrl="customRelayUrl"
             :keyPair="keyPair"
             :deviceName="deviceName"
             :devicePicture="devicePicture"
             :pairedDeviceName="pairedDeviceName"
             :pairedDevicePicture="pairedDevicePicture"
-            :ddnsHostname="ddnsHostname"
-            :enableUpnp="enableUpnp"
-            :enableDdns="enableDdns"
             :fileAccessGrantedDesktop="fileAccessGrantedDesktop"
             :fileAccessGrantedPhone="fileAccessGrantedPhone"
             :themeMode="themeMode"
             @update:flightRecorderEnabled="handleToggleFlightRecorder"
             @update:neuralAnomalyEnabled="handleToggleNeuralAnomaly"
-            @update:beaconDiscoveryEnabled="beaconDiscoveryEnabled = $event"
+            @update:directP2pEnabled="directP2pEnabled = $event"
+            @toggleTorShield="toggleTorShield"
+            @update:personalRelayEnabled="personalRelayEnabled = $event"
+            @update:customRelayUrl="customRelayUrl = $event"
             @update:deviceName="deviceName = $event"
             @update:devicePicture="devicePicture = $event"
-            @update:ddnsHostname="ddnsHostname = $event"
-            @update:enableUpnp="enableUpnp = $event"
-            @update:enableDdns="enableDdns = $event"
             @update:fileAccessGrantedDesktop="fileAccessGrantedDesktop = $event"
             @update:fileAccessGrantedPhone="fileAccessGrantedPhone = $event"
             @update:themeMode="themeMode = $event"
@@ -389,14 +375,6 @@ onUnmounted(() => {
         :mediaState="mediaState"
         :getMediaIcon="getMediaIcon"
         @mediaAction="handleMediaAction"
-      />
-
-      <ManualIpModal 
-        :show="showManualIpDialog"
-        v-model:manualIpInput="manualIpInput"
-        v-model:manualPortInput="manualPortInput"
-        @close="showManualIpDialog = false"
-        @submit="submitManualPairing"
       />
 
       <SasVerificationModal 

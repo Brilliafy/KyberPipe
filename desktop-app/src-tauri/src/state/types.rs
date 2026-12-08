@@ -1,8 +1,8 @@
 // AUDIT #21: the clipboard deduplicator is an app-level helper — it now lives
 // in `core_crypto::utils`, not the crypto-primitive re-export module.
+use core_crypto::PqKeyPair;
 use core_crypto::packets::{SensorPacket, SmsPacket};
 use core_crypto::utils::ClipboardDeduplicator;
-use core_crypto::PqKeyPair;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
@@ -39,7 +39,7 @@ impl std::fmt::Display for SecureString {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Default)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct AppSettings {
     /// Every field carries `#[serde(default)]` (AUDIT F1 hardening): now that
     /// settings.json is LOADED at startup, a file written by an older build
@@ -54,12 +54,6 @@ pub struct AppSettings {
     #[serde(default)]
     pub paired_device_picture: Option<String>,
     #[serde(default)]
-    pub ddns_hostname: String,
-    #[serde(default)]
-    pub enable_upnp: bool,
-    #[serde(default)]
-    pub enable_ddns: bool,
-    #[serde(default)]
     pub is_paired: bool,
     #[serde(default)]
     pub file_access_granted_desktop: bool,
@@ -68,46 +62,60 @@ pub struct AppSettings {
     #[serde(default)]
     pub theme_mode: Option<String>,
     #[serde(default)]
-    pub pathway_order: Option<Vec<String>>,
-    #[serde(default)]
-    pub wireguard_active: bool,
-    #[serde(default)]
     pub yubikey_bound: bool,
-    /// Opt-in LAN beacon discovery (audit finding #20: the 30s cleartext UDP
-    /// beacon disclosed device name + LAN IP + a truncated key hash to every
-    /// host on the LAN). Default OFF — the phone can always pair via the QR
-    /// (which carries the IP); beacons are only emitted when the user
-    /// explicitly enables discovery, and never carry the device name.
+    /// Stage 2/3 Direct P2P Acceleration (QUIC PATH_CHALLENGE hole-punching & LAN).
+    /// When OFF, `iroh` installs `AddrFilter::relay_only()` so host IPs stay hidden.
+    #[serde(default = "default_true")]
+    pub direct_p2p_enabled: bool,
+    /// Embedded `arti-client` Tor Metadata Shield for outbound relay traffic.
+    /// Automatically enforces relay-only mode when active.
     #[serde(default)]
-    pub beacon_discovery_enabled: bool,
-    /// One-way inbound clipboard policy (audit finding #13): whether a paired
-    /// phone may WRITE to the desktop's OS clipboard. Default ON (back-compat:
-    /// clipboard mirroring is the product's headline feature), but the gate is
-    /// now a real, user-toggleable policy instead of an unconditional trust of
-    /// the phone. When OFF, inbound clipboard payloads are decrypted and
-    /// deduplicated but the OS clipboard is NOT written (a notification event
-    /// is emitted instead).
+    pub tor_shield_enabled: bool,
+    /// Allow this desktop node (when reachable via iroh) to act as a blind
+    /// multi-hop `STREAM_RELAY_FORWARD` forwarder (`PC A -> Home PC -> Phone`).
+    #[serde(default)]
+    pub personal_relay_enabled: bool,
+    /// Optional custom HTTPS `iroh-relay` URL (overrides public default relays).
+    #[serde(default)]
+    pub custom_relay_url: String,
+    /// One-way inbound clipboard policy (audit finding #13).
     #[serde(default = "default_true")]
     pub inbound_clipboard_enabled: bool,
-    /// ── Persisted pairing identity (audit F1 fix) ──
-    /// These four fields are PUBLIC data (certificate hashes + peer public
-    /// keys) — safe to store in settings.json. They let a desktop restart
-    /// rebuild the mTLS client-cert allowlist and the per-peer cert→ratchet
-    /// routing map, which the legacy code kept process-global/in-memory only:
-    /// after ANY restart `is_paired` stayed true (persisted) while the
-    /// allowlist and peer map came back empty, so every inbound stream was
-    /// rejected with "Peer certificate not authorized" while the UI still
-    /// showed paired — a silent data-plane outage.
-    #[serde(default)]
+    /// Primary paired peer's TLS 1.3-verified `iroh::EndpointId`.
+    #[serde(default, alias = "paired_client_cert_hash")]
     pub paired_client_cert_hash: String,
     #[serde(default)]
     pub pairing_initiator_pk: String,
     #[serde(default)]
     pub pairing_initiator_x25519_pk: String,
-    /// Client-cert hash → ratchet peer id (multi-device). Restored so a second
-    /// paired device's streams route to ITS session after a restart.
-    #[serde(default)]
+    /// Peer `EndpointId` -> ratchet peer id (multi-device).
+    #[serde(default, alias = "peer_cert_ratchet_map")]
     pub peer_cert_ratchet_map: std::collections::HashMap<String, String>,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            device_name: None,
+            device_picture: None,
+            paired_device_name: None,
+            paired_device_picture: None,
+            is_paired: false,
+            file_access_granted_desktop: false,
+            file_access_granted_phone: false,
+            theme_mode: None,
+            yubikey_bound: false,
+            direct_p2p_enabled: true,
+            tor_shield_enabled: false,
+            personal_relay_enabled: false,
+            custom_relay_url: String::new(),
+            inbound_clipboard_enabled: true,
+            paired_client_cert_hash: String::new(),
+            pairing_initiator_pk: String::new(),
+            pairing_initiator_x25519_pk: String::new(),
+            peer_cert_ratchet_map: std::collections::HashMap::new(),
+        }
+    }
 }
 
 /// Serde default for the inbound-clipboard policy: ON for backward
@@ -227,7 +235,6 @@ pub struct PairingState {
 
 pub struct NetworkState {
     pub connection: ConnectionState,
-    pub tor_child: Option<std::process::Child>,
     pub mesh_crdt: core_crypto::crypto::LwwRegisterCRDT<String>,
 }
 
@@ -235,7 +242,6 @@ impl Default for NetworkState {
     fn default() -> Self {
         Self {
             connection: ConnectionState::default(),
-            tor_child: None,
             mesh_crdt: core_crypto::crypto::LwwRegisterCRDT::new(
                 "Local Engine State".to_string(),
                 "desktop_node_1".to_string(),

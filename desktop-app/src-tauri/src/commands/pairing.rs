@@ -100,42 +100,43 @@ pub async fn perform_sas_confirmation(
     let shared_secret_hex = state.get_pending_shared_secret().to_string();
     if !shared_secret_hex.is_empty() {
         let peer_id = state.get_pairing_initiator_pk();
-        if !peer_id.is_empty() {
-            if let Ok(shared_secret) = hex::decode(&shared_secret_hex) {
-                let peer_mlkem = hex::decode(state.get_pairing_initiator_pk()).unwrap_or_default();
-                let peer_x25519 =
-                    hex::decode(state.get_pairing_initiator_x25519_pk()).unwrap_or_default();
-                // Audit finding #1: the ratchet's initial DH identity must be OUR
-                // OWN pairing keypair (the public halves the phone encapsulated
-                // to). The private halves stay in Rust — never cross to the
-                // renderer. Using a fresh ratchet keypair here would guarantee a
-                // permanent desync at the first rekey boundary (seq 100).
-                //
-                // Audit KYP-2026-02 #2 (CRITICAL): a RE-PAIR must never silently
-                // keep the OLD ratchet session. `ratchet_init_session_with_keypair`
-                // rejects when a session already exists for this peer; the old
-                // code discarded that error with `let _ =`, leaving the stale
-                // session (old master secret, old keypair) live while the phone
-                // installed a fresh one — a guaranteed permanent desync that
-                // presents as "paired but nothing syncs". Mirror the Android
-                // flow: remove the existing session FIRST, then init, and
-                // PROPAGATE any error instead of swallowing it. There is no
-                // legacy fresh-keypair fallback: init without OUR pairing
-                // keypair would permanently desync at the first rekey boundary,
-                // so pairing fails loudly instead (audit KYP-2026-02 #18).
-                let mut our_pair = state.get_keypair().ok_or_else(|| {
-                    "No local pairing keypair registered — cannot initialize the ratchet session. \
+        if !peer_id.is_empty()
+            && let Ok(shared_secret) = hex::decode(&shared_secret_hex)
+        {
+            let peer_mlkem = hex::decode(state.get_pairing_initiator_pk()).unwrap_or_default();
+            let peer_x25519 =
+                hex::decode(state.get_pairing_initiator_x25519_pk()).unwrap_or_default();
+            // Audit finding #1: the ratchet's initial DH identity must be OUR
+            // OWN pairing keypair (the public halves the phone encapsulated
+            // to). The private halves stay in Rust — never cross to the
+            // renderer. Using a fresh ratchet keypair here would guarantee a
+            // permanent desync at the first rekey boundary (seq 100).
+            //
+            // Audit KYP-2026-02 #2 (CRITICAL): a RE-PAIR must never silently
+            // keep the OLD ratchet session. `ratchet_init_session_with_keypair`
+            // rejects when a session already exists for this peer; the old
+            // code discarded that error with `let _ =`, leaving the stale
+            // session (old master secret, old keypair) live while the phone
+            // installed a fresh one — a guaranteed permanent desync that
+            // presents as "paired but nothing syncs". Mirror the Android
+            // flow: remove the existing session FIRST, then init, and
+            // PROPAGATE any error instead of swallowing it. There is no
+            // legacy fresh-keypair fallback: init without OUR pairing
+            // keypair would permanently desync at the first rekey boundary,
+            // so pairing fails loudly instead (audit KYP-2026-02 #18).
+            let mut our_pair = state.get_keypair().ok_or_else(|| {
+                "No local pairing keypair registered — cannot initialize the ratchet session. \
                      Generate a pairing keypair first, then re-pair."
-                        .to_string()
-                })?;
-                // Remove any pre-existing session for this peer so the fresh
-                // pairing key material is installed atomically. The Rust-INTERNAL
-                // impl is called directly (not the raw-secrets UniFFI export,
-                // which is cfg(test)-gated — audit KYP-2026-02 #25): this is a
-                // same-process crate call, never an FFI boundary, so no secret
-                // bytes are marshalled.
-                core_crypto::ratchet_remove_session(peer_id.clone());
-                core_crypto::ratchet_ffi::ratchet_init_session_with_keypair_impl(
+                    .to_string()
+            })?;
+            // Remove any pre-existing session for this peer so the fresh
+            // pairing key material is installed atomically. The Rust-INTERNAL
+            // impl is called directly (not the raw-secrets UniFFI export,
+            // which is cfg(test)-gated — audit KYP-2026-02 #25): this is a
+            // same-process crate call, never an FFI boundary, so no secret
+            // bytes are marshalled.
+            core_crypto::ratchet_remove_session(peer_id.clone());
+            core_crypto::ratchet_ffi::ratchet_init_session_with_keypair_impl(
                     &peer_id,
                     &shared_secret,
                     true,
@@ -161,31 +162,30 @@ pub async fn perform_sas_confirmation(
                         "Failed to initialize ratchet session for peer {peer_id}: {e} — re-pair required"
                     )
                 })?;
-                // AUDIT P1-2 (MEDIUM, one-sided epoch bump): the Android flow
-                // explicitly bumps the fresh session to epoch 1 so a stale
-                // pre-re-pair snapshot (epoch 0, large counters) is
-                // distinguished from the fresh session at restore. The desktop
-                // left the fresh session at epoch 0, so its restore guard
-                // (`is_rollback`) refused the new epoch-0/0/0/0 snapshot
-                // against the old high-water (epoch 0, gen≥1, send≥1, recv≥1)
-                // whenever the old watermark survived the unpair — silent
-                // session loss after a restart following a re-pair. Bump the
-                // epoch HERE, immediately after the fresh init and before the
-                // first persist, mirroring the phone exactly. The epoch-aware
-                // dirty-gate in the poll handler then persists the fresh
-                // (epoch 1) snapshot + watermark on the next poll.
-                if let Some(new_epoch) = core_crypto::ratchet_bump_pairing_epoch(peer_id.clone()) {
-                    tracing::info!(
-                        "[Pairing] Fresh ratchet session for {peer_id} bumped to pairing epoch {new_epoch} (audit P1-2)"
-                    );
-                }
-                // Audit F14: the `get_keypair()` clone (and the transient secret
-                // halves it carried) must not linger in freed heap — the
-                // ratchet impl has copied what it needs into ZeroizeOnDrop
-                // storage; wipe the clone now.
-                use zeroize::Zeroize;
-                our_pair.zeroize();
+            // AUDIT P1-2 (MEDIUM, one-sided epoch bump): the Android flow
+            // explicitly bumps the fresh session to epoch 1 so a stale
+            // pre-re-pair snapshot (epoch 0, large counters) is
+            // distinguished from the fresh session at restore. The desktop
+            // left the fresh session at epoch 0, so its restore guard
+            // (`is_rollback`) refused the new epoch-0/0/0/0 snapshot
+            // against the old high-water (epoch 0, gen≥1, send≥1, recv≥1)
+            // whenever the old watermark survived the unpair — silent
+            // session loss after a restart following a re-pair. Bump the
+            // epoch HERE, immediately after the fresh init and before the
+            // first persist, mirroring the phone exactly. The epoch-aware
+            // dirty-gate in the poll handler then persists the fresh
+            // (epoch 1) snapshot + watermark on the next poll.
+            if let Some(new_epoch) = core_crypto::ratchet_bump_pairing_epoch(peer_id.clone()) {
+                tracing::info!(
+                    "[Pairing] Fresh ratchet session for {peer_id} bumped to pairing epoch {new_epoch} (audit P1-2)"
+                );
             }
+            // Audit F14: the `get_keypair()` clone (and the transient secret
+            // halves it carried) must not linger in freed heap — the
+            // ratchet impl has copied what it needs into ZeroizeOnDrop
+            // storage; wipe the clone now.
+            use zeroize::Zeroize;
+            our_pair.zeroize();
         }
 
         // AUDIT #2 (follow-up): the decoded key bytes are also wrapped in
@@ -222,47 +222,19 @@ pub async fn perform_sas_confirmation(
                 .store(handle, std::sync::atomic::Ordering::Release);
         }
     }
-    // Store pinned client cert hash and rebind server with mTLS BEFORE marking as paired
-    let cert_hash = state.get_pending_client_cert_hash();
-    if !cert_hash.is_empty() {
-        // Promote the pairing connection's identity to the trusted peer identity
-        // used to authorize post-pairing streams.
-        state.set_paired_client_cert_hash(cert_hash.clone());
-        // AUDIT F12: register the per-peer cert→ratchet-id mapping so this
-        // device's poll/clipboard/SMS/media streams route to ITS session, not
-        // the global pairing id (which a SECOND paired device would otherwise
-        // corrupt).
+    // Pin peer EndpointId immediately — iroh already verifies remote_id() at TLS 1.3.
+    let endpoint_id = state.get_pending_client_cert_hash();
+    if !endpoint_id.is_empty() {
+        state.set_paired_client_cert_hash(endpoint_id.clone());
         let peer_id = state.get_pairing_initiator_pk();
         if !peer_id.is_empty() {
-            state.register_peer_cert_mapping(&peer_id, &cert_hash);
+            state.register_peer_cert_mapping(&peer_id, &endpoint_id);
         }
-        // AUDIT F1 FIX: persist the pairing identity NOW so a desktop restart
-        // can rebuild the mTLS allowlist + peer routing map (public data only:
-        // cert hashes + peer public keys). Without this, the allowlist and map
-        // were process-global/in-memory and every restart severed the data
-        // plane while `is_paired` stayed true.
         state.persist_pairing_identity();
-        core_crypto::quic_app::set_pinned_client_cert(cert_hash.clone());
-        // AUDIT FINDING #4 (multi-device): registering the per-peer mapping
-        // must ALSO extend the TLS-layer allowlist so a SECOND paired device's
-        // certificate passes the TLS handshake (the single-pin verifier would
-        // otherwise reject it before the stream layer ever ran). Both layers
-        // now enforce the same set.
-        core_crypto::quic_app::register_allowed_client_cert(cert_hash.clone());
-        match core_crypto::quic_app::QuicAppManager::rebind_server(9876).await {
-            Ok(()) => {
-                tracing::info!("[Pairing] Server rebound with mTLS enforcement completed prior to pairing state promotion");
-            }
-            Err(e) => {
-                tracing::warn!(
-                    "[Pairing] Server rebind failed: {e} — mTLS will take effect on next restart"
-                );
-            }
-        }
+        core_crypto::quic_app::register_allowed_peer_id(endpoint_id);
     }
-    // Transition: SasPending → Confirmed (audit finding #24 — the single
-    // confirmation transition clears the pending handshake fields).
     state.confirm_pairing();
+    crate::commands::stop_mdns_internal(state);
     {
         let mut settings = state.settings.lock();
         settings.is_paired = true;
@@ -271,10 +243,10 @@ pub async fn perform_sas_confirmation(
     state.save_settings();
     crate::handlers::IS_SESSION_KEY_AUTHENTICATED.store(true, std::sync::atomic::Ordering::Release);
     state.set_connection_status("ACTIVE".to_string());
-    state.set_connection_method("QUIC mTLS".to_string());
+    state.set_connection_method("iroh PQC QUIC".to_string());
     state.set_connection_color("green".to_string());
     state.add_log(
-        "[Pairing] SAS verified. Server rebound with mTLS. Session key promoted. Fully paired."
+        "[Pairing] SAS verified. Peer EndpointId authorized. Session key promoted. Fully paired."
             .to_string(),
     );
 
@@ -374,37 +346,61 @@ pub fn store_key_in_secure_enclave(
     if !crate::commands::security::consume_privilege_token("store_key_in_secure_enclave", &token) {
         return Err("Privileged action requires a fresh confirmation token".into());
     }
+    let trimmed_name = key_name.trim();
+    if trimmed_name.is_empty()
+        || trimmed_name.len() > 64
+        || !trimmed_name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err("Invalid key name".into());
+    }
+    const RESERVED_KEYRING_ACCOUNTS: &[&str] = &[
+        "iroh_secret_key_hex",
+        "pairing_keypair",
+        "session_key",
+        "snapshot_key",
+        "ratchet_watermark",
+        "master_identity_key",
+    ];
+    if RESERVED_KEYRING_ACCOUNTS.contains(&trimmed_name) {
+        return Err("Cannot overwrite internal system keyring entry".into());
+    }
     // Validate that the payload is hex so we never store garbage.
     hex::decode(&secret_hex).map_err(|e| format!("Secret must be hex-encoded: {e}"))?;
-    write_keyring_secret(&key_name, &secret_hex)
+    write_keyring_secret(trimmed_name, &secret_hex)
 }
 
 #[tauri::command]
 pub fn get_pairing_config(
     host_pk_hex: String,
-    wireguard_pk_hex: String,
+    host_x25519_pk_hex: String,
     token: String,
     state: State<'_, std::sync::Arc<AppState>>,
 ) -> Result<core_crypto::PairingConfig, String> {
-    // Audit KYP-2026-02 #6: the pairing config discloses host identity
-    // metadata (local IP, WireGuard key hash) plus a fresh QR nonce — an
-    // enumeration oracle. Gate it behind a fresh user-gesture token so a
-    // renderer compromise cannot harvest it silently. (Wi-Fi Direct MAC / P2P
-    // IP fields were removed with the P2P feature — audit finding #1.)
     if !crate::commands::security::consume_privilege_token("get_pairing_config", &token) {
         return Err("Building a pairing QR requires a fresh user-gesture token".into());
     }
-    state.add_log("[Pairing] Generated Out-of-Band Pairing Config".to_string());
-    let mut config = core_crypto::generate_pairing_config(host_pk_hex, wireguard_pk_hex)
-        .map_err(|e| e.to_string())?;
-    // Audit finding #20: the QR nonce gate is MANDATORY and the nonce is issued
-    // by the backend (at app start AND refreshed here on every QR build) — the
-    // phone must echo THIS nonce in its pairing payload. Overriding the
-    // config's internally-generated nonce with the app-issued one keeps the QR
-    // and the server-side gate in lockstep (a stale internally-generated nonce
-    // would otherwise desync the check).
+    let (direct_p2p, tor_shield) = {
+        let s = state.settings.lock();
+        (s.direct_p2p_enabled, s.tor_shield_enabled)
+    };
+    let node = core_crypto::quic_app::get_server_mesh_node()
+        .ok_or_else(|| "Mesh server endpoint not initialized yet".to_string())?;
+    let endpoint_id = node.endpoint_id_string();
+    let relay_url = node.relay_url_string().unwrap_or_default();
+
+    let mut config = core_crypto::generate_pairing_config(
+        host_pk_hex,
+        host_x25519_pk_hex,
+        endpoint_id,
+        relay_url,
+        direct_p2p && !tor_shield,
+    )
+    .map_err(|e| e.to_string())?;
     let nonce = state.issue_fresh_pairing_nonce();
     config.pairing_nonce_hex = nonce;
+    state.add_log("[Pairing] Generated Key-Addressed iroh Pairing Config".to_string());
     Ok(config)
 }
 
@@ -431,9 +427,12 @@ pub fn get_pairing_nonce(
 /// pairing QR so the phone pins the certificate bound to the QR — never the
 /// certificate observed on a possibly MITM'd bootstrap connection (audit
 /// finding #15).
+/// Key-addressed `iroh::EndpointId` string for this desktop node.
 #[tauri::command]
 pub fn get_server_cert_hash() -> Result<String, String> {
-    Ok(core_crypto::quic_server_cert_hash().unwrap_or_default())
+    Ok(core_crypto::quic_app::get_server_mesh_node()
+        .map(|n| n.endpoint_id_string())
+        .unwrap_or_default())
 }
 
 #[cfg(test)]
@@ -483,7 +482,7 @@ mod keyring_tests {
         );
         // Cleanup
         let _ = keyring::Entry::new(KEYRING_SERVICE, "test_roundtrip_key")
-            .and_then(|e| e.delete_password());
+            .and_then(|e| e.delete_credential());
     }
 
     /// The stored payload must be the plaintext secret (hex), not an encrypted
@@ -503,6 +502,6 @@ mod keyring_tests {
             stored, secret_hex,
             "keyring stores the plain secret hex directly"
         );
-        let _ = entry.delete_password();
+        let _ = entry.delete_credential();
     }
 }

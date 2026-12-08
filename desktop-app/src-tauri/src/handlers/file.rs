@@ -1,22 +1,31 @@
 use crate::state::AppState;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Instant;
 use tracing::warn;
+
+const MAX_CONCURRENT_TRANSFERS: usize = 8;
+const MAX_TRANSFER_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB
+static STAGING_SEQ: AtomicU64 = AtomicU64::new(1);
 
 struct InFlightTransfer {
     file_name: String,
     file_size: u64,
     total_chunks: u32,
     expected_sha256: String,
-    chunks: HashMap<u32, Vec<u8>>,
-    received_bytes: usize,
+    staging_path: PathBuf,
+    write_lock: Arc<Mutex<()>>,
+    reserved_chunks: HashSet<u32>,
+    chunk_spans: HashMap<u32, (u64, usize)>,
+    received_bytes: u64,
     created_at: Instant,
 }
 
-static ACTIVE_TRANSFERS: LazyLock<Mutex<HashMap<String, InFlightTransfer>>> =
+static ACTIVE_TRANSFERS: LazyLock<Mutex<HashMap<(String, String), InFlightTransfer>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Sanitizes a filename from the peer to prevent directory traversal.
@@ -42,12 +51,27 @@ fn get_download_dir() -> PathBuf {
         })
 }
 
-/// Finds a unique destination path in Downloads to avoid clobbering existing files.
-fn resolve_unique_path(dir: &Path, file_name: &str) -> PathBuf {
+/// Atomically reserve and open a unique destination file in Downloads using
+/// `O_CREAT | O_EXCL` (`create_new(true)`) so concurrent writes or symlinks cannot clobber files.
+fn create_unique_file(dir: &Path, file_name: &str) -> std::io::Result<(PathBuf, std::fs::File)> {
+    let open_new = |candidate: &Path| {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        opts.open(candidate)
+    };
+
     let base_path = dir.join(file_name);
-    if !base_path.exists() {
-        return base_path;
+    match open_new(&base_path) {
+        Ok(f) => return Ok((base_path, f)),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
     }
+
     let stem = Path::new(file_name)
         .file_stem()
         .and_then(|s| s.to_str())
@@ -60,17 +84,38 @@ fn resolve_unique_path(dir: &Path, file_name: &str) -> PathBuf {
 
     for i in 1..1000 {
         let candidate = dir.join(format!("{stem} ({i}){ext}"));
-        if !candidate.exists() {
-            return candidate;
+        match open_new(&candidate) {
+            Ok(f) => return Ok((candidate, f)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
         }
     }
-    dir.join(format!(
+
+    let fallback = dir.join(format!(
         "{stem}_{}{ext}",
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0)
-    ))
+    ));
+    let f = open_new(&fallback)?;
+    Ok((fallback, f))
+}
+
+fn create_staging_file(download_dir: &Path) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(download_dir)?;
+    let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let path = download_dir.join(format!(".kyberpipe_part_{pid}_{seq}.tmp"));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(&path)?;
+    Ok(path)
 }
 
 pub(crate) async fn handle_file(body: Vec<u8>, peer_id: String, state: Arc<AppState>) -> Vec<u8> {
@@ -95,172 +140,356 @@ pub(crate) async fn handle_file(body: Vec<u8>, peer_id: String, state: Arc<AppSt
         }
     };
 
-    let action = val.get("action").and_then(|v| v.as_str()).unwrap_or("chunk");
-    if action == "chunk" {
-        let transfer_id = match val.get("transfer_id").and_then(|v| v.as_str()) {
-            Some(id) if !id.is_empty() => id.to_string(),
-            _ => {
-                return r#"{"status":"error","reason":"Missing transfer_id"}"#
-                    .to_string()
-                    .into_bytes()
-            }
-        };
+    let action = val
+        .get("action")
+        .and_then(|v| v.as_str())
+        .unwrap_or("chunk");
+    if action != "chunk" {
+        return serde_json::json!({"status":"error","reason":"Unknown file action"})
+            .to_string()
+            .into_bytes();
+    }
 
-        let raw_name = match val.get("file_name").and_then(|v| v.as_str()) {
-            Some(n) => n,
-            None => {
-                return r#"{"status":"error","reason":"Missing file_name"}"#
-                    .to_string()
-                    .into_bytes()
-            }
-        };
-
-        let safe_name = match sanitize_filename(raw_name) {
-            Some(n) => n,
-            None => {
-                return r#"{"status":"error","reason":"Malicious filename rejected"}"#
-                    .to_string()
-                    .into_bytes()
-            }
-        };
-
-        let file_size = val.get("file_size").and_then(|v| v.as_u64()).unwrap_or(0);
-        if file_size > 1024 * 1024 * 1024 {
-            return r#"{"status":"error","reason":"File size exceeds 1 GiB limit"}"#
+    let transfer_id = match val.get("transfer_id").and_then(|v| v.as_str()) {
+        Some(id) if !id.is_empty() && id.len() <= 128 => id.to_string(),
+        _ => {
+            return r#"{"status":"error","reason":"Missing or invalid transfer_id"}"#
                 .to_string()
                 .into_bytes();
         }
+    };
 
-        let chunk_index = val.get("chunk_index").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-        let total_chunks = val.get("total_chunks").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
-        if chunk_index >= total_chunks || total_chunks > 100_000 {
-            return r#"{"status":"error","reason":"Invalid chunk bounds"}"#
+    let raw_name = match val.get("file_name").and_then(|v| v.as_str()) {
+        Some(n) => n,
+        None => {
+            return r#"{"status":"error","reason":"Missing file_name"}"#
                 .to_string()
                 .into_bytes();
         }
+    };
 
-        let data_b64 = val.get("data_b64").and_then(|v| v.as_str()).unwrap_or("");
-        let chunk_data = match base64::Engine::decode(
-            &base64::engine::general_purpose::STANDARD,
-            data_b64,
-        ) {
+    let safe_name = match sanitize_filename(raw_name) {
+        Some(n) => n,
+        None => {
+            return r#"{"status":"error","reason":"Malicious filename rejected"}"#
+                .to_string()
+                .into_bytes();
+        }
+    };
+
+    let file_size = val.get("file_size").and_then(|v| v.as_u64()).unwrap_or(0);
+    if file_size > MAX_TRANSFER_BYTES {
+        return r#"{"status":"error","reason":"File size exceeds 1 GiB limit"}"#
+            .to_string()
+            .into_bytes();
+    }
+
+    let chunk_index = val
+        .get("chunk_index")
+        .and_then(|v| v.as_u64())
+        .and_then(|v| u32::try_from(v).ok());
+    let total_chunks = val
+        .get("total_chunks")
+        .and_then(|v| v.as_u64())
+        .and_then(|v| u32::try_from(v).ok());
+    let (Some(chunk_index), Some(total_chunks)) = (chunk_index, total_chunks) else {
+        return r#"{"status":"error","reason":"Invalid chunk index or count"}"#
+            .to_string()
+            .into_bytes();
+    };
+    if total_chunks == 0 || chunk_index >= total_chunks || total_chunks > 100_000 {
+        return r#"{"status":"error","reason":"Invalid chunk bounds"}"#
+            .to_string()
+            .into_bytes();
+    }
+
+    let expected_sha256 = val
+        .get("sha256")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_lowercase();
+    if expected_sha256.len() != 64 || !expected_sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return r#"{"status":"error","reason":"Missing or invalid sha256 checksum"}"#
+            .to_string()
+            .into_bytes();
+    }
+
+    let data_b64 = val.get("data_b64").and_then(|v| v.as_str()).unwrap_or("");
+    let chunk_data =
+        match base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data_b64) {
             Ok(d) => d,
             Err(_) => {
                 return r#"{"status":"error","reason":"Invalid base64 chunk"}"#
                     .to_string()
-                    .into_bytes()
+                    .into_bytes();
             }
         };
 
-        let expected_sha256 = val
-            .get("sha256")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_lowercase();
+    let transfer_key = (peer_id.clone(), transfer_id.clone());
 
-        let mut transfers = ACTIVE_TRANSFERS.lock().unwrap();
+    // Reserve chunk slot and byte budget atomically under ACTIVE_TRANSFERS
+    // before performing blocking disk I/O (prevents concurrent chunk TOCTOU).
+    let (staging_path, write_lock, chunk_len_u64) = {
+        let mut transfers = ACTIVE_TRANSFERS.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
-        transfers.retain(|_, v| now.duration_since(v.created_at).as_secs() < 3600);
-
-        let session = transfers
-            .entry(transfer_id.clone())
-            .or_insert_with(|| InFlightTransfer {
-                file_name: safe_name.clone(),
-                file_size,
-                total_chunks,
-                expected_sha256: expected_sha256.clone(),
-                chunks: HashMap::new(),
-                received_bytes: 0,
-                created_at: now,
-            });
-
-        session.received_bytes += chunk_data.len();
-        session.chunks.insert(chunk_index, chunk_data);
-
-        if session.chunks.len() == session.total_chunks as usize {
-            let mut assembled = Vec::with_capacity(session.file_size as usize);
-            for i in 0..session.total_chunks {
-                if let Some(c) = session.chunks.get(&i) {
-                    assembled.extend_from_slice(c);
-                } else {
-                    return r#"{"status":"error","reason":"Missing chunk during assembly"}"#
-                        .to_string()
-                        .into_bytes();
-                }
+        let mut stale_paths = Vec::new();
+        transfers.retain(|_, v| {
+            let keep = now.duration_since(v.created_at).as_secs() < 3600;
+            if !keep {
+                stale_paths.push(v.staging_path.clone());
             }
+            keep
+        });
+        for p in stale_paths {
+            let _ = std::fs::remove_file(p);
+        }
 
-            if !session.expected_sha256.is_empty() {
-                let actual_sha = hex::encode(Sha256::digest(&assembled)).to_lowercase();
-                if actual_sha != session.expected_sha256 {
-                    warn!(
-                        "[File Transfer] SHA-256 checksum mismatch for {safe_name}: expected {} got {}",
-                        session.expected_sha256, actual_sha
-                    );
-                    transfers.remove(&transfer_id);
-                    return r#"{"status":"error","reason":"Checksum verification failed"}"#
-                        .to_string()
-                        .into_bytes();
-                }
-            }
-
-            let download_dir = get_download_dir();
-            let _ = std::fs::create_dir_all(&download_dir);
-            let final_path = resolve_unique_path(&download_dir, &session.file_name);
-
-            if let Err(e) = std::fs::write(&final_path, &assembled) {
-                warn!("[File Transfer] Write to {:?} failed: {e}", final_path);
-                transfers.remove(&transfer_id);
-                return serde_json::json!({"status":"error","reason":format!("File write failed: {e}")})
+        if !transfers.contains_key(&transfer_key) {
+            if transfers.len() >= MAX_CONCURRENT_TRANSFERS {
+                return r#"{"status":"error","reason":"Too many concurrent file transfers"}"#
                     .to_string()
                     .into_bytes();
             }
+            let download_dir = get_download_dir();
+            let Ok(staging) = create_staging_file(&download_dir) else {
+                return r#"{"status":"error","reason":"Failed to allocate staging file"}"#
+                    .to_string()
+                    .into_bytes();
+            };
+            transfers.insert(
+                transfer_key.clone(),
+                InFlightTransfer {
+                    file_name: safe_name.clone(),
+                    file_size,
+                    total_chunks,
+                    expected_sha256: expected_sha256.clone(),
+                    staging_path: staging,
+                    write_lock: Arc::new(Mutex::new(())),
+                    reserved_chunks: HashSet::new(),
+                    chunk_spans: HashMap::new(),
+                    received_bytes: 0,
+                    created_at: now,
+                },
+            );
+        }
 
-            let file_name = session.file_name.clone();
-            let file_len = assembled.len();
-            transfers.remove(&transfer_id);
-            drop(transfers);
+        let Some(session) = transfers.get_mut(&transfer_key) else {
+            return r#"{"status":"error","reason":"Transfer session missing"}"#
+                .to_string()
+                .into_bytes();
+        };
+        if session.file_name != safe_name
+            || session.file_size != file_size
+            || session.total_chunks != total_chunks
+            || session.expected_sha256 != expected_sha256
+        {
+            return r#"{"status":"error","reason":"Transfer metadata mismatch"}"#
+                .to_string()
+                .into_bytes();
+        }
+        if session.reserved_chunks.contains(&chunk_index) {
+            return r#"{"status":"error","reason":"Duplicate chunk index"}"#
+                .to_string()
+                .into_bytes();
+        }
+        let chunk_len_u64 = chunk_data.len() as u64;
+        let Some(new_total) = session.received_bytes.checked_add(chunk_len_u64) else {
+            return r#"{"status":"error","reason":"Transfer byte count overflow"}"#
+                .to_string()
+                .into_bytes();
+        };
+        if new_total > session.file_size {
+            return r#"{"status":"error","reason":"Received bytes exceed declared file_size"}"#
+                .to_string()
+                .into_bytes();
+        }
+        session.reserved_chunks.insert(chunk_index);
+        session.received_bytes = new_total;
+        (
+            session.staging_path.clone(),
+            session.write_lock.clone(),
+            chunk_len_u64,
+        )
+    };
 
+    // Append chunk to staging file on blocking thread pool, serialized per transfer.
+    let staging_clone = staging_path.clone();
+    let write_res = tokio::task::spawn_blocking(move || -> std::io::Result<(u64, usize)> {
+        let _io_guard = write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&staging_clone)?;
+        let offset = f.seek(SeekFrom::End(0))?;
+        f.write_all(&chunk_data)?;
+        Ok((offset, chunk_data.len()))
+    })
+    .await;
+
+    let (offset, written_len) = match write_res {
+        Ok(Ok(span)) => span,
+        _ => {
+            let mut transfers = ACTIVE_TRANSFERS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(session) = transfers.get_mut(&transfer_key) {
+                session.reserved_chunks.remove(&chunk_index);
+                session.received_bytes = session.received_bytes.saturating_sub(chunk_len_u64);
+            }
+            return r#"{"status":"error","reason":"Failed to write chunk to staging file"}"#
+                .to_string()
+                .into_bytes();
+        }
+    };
+
+    let completed = {
+        let mut transfers = ACTIVE_TRANSFERS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(session) = transfers.get_mut(&transfer_key) else {
+            let _ = std::fs::remove_file(&staging_path);
+            return r#"{"status":"error","reason":"Transfer session expired"}"#
+                .to_string()
+                .into_bytes();
+        };
+        session
+            .chunk_spans
+            .insert(chunk_index, (offset, written_len));
+        if session.chunk_spans.len() == session.total_chunks as usize {
+            transfers.remove(&transfer_key)
+        } else {
+            let resp = serde_json::json!({
+                "status": "ok",
+                "chunk_index": chunk_index,
+                "received": session.chunk_spans.len(),
+                "total": session.total_chunks
+            })
+            .to_string()
+            .into_bytes();
+            return resp;
+        }
+    };
+
+    let Some(completed) = completed else {
+        return r#"{"status":"error","reason":"Transfer session missing"}"#
+            .to_string()
+            .into_bytes();
+    };
+
+    if completed.received_bytes != completed.file_size {
+        let _ = std::fs::remove_file(&completed.staging_path);
+        return r#"{"status":"error","reason":"Assembled size does not match file_size"}"#
+            .to_string()
+            .into_bytes();
+    }
+
+    let safe_name = completed.file_name.clone();
+    let expected_sha256 = completed.expected_sha256.clone();
+    let total_chunks = completed.total_chunks;
+    let spans = completed.chunk_spans;
+    let staging_to_clean = completed.staging_path.clone();
+
+    let finalize_res = tokio::task::spawn_blocking(move || -> Result<(PathBuf, u64), String> {
+        let mut src = std::fs::File::open(&staging_to_clean)
+            .map_err(|e| format!("Failed to open staging file: {e}"))?;
+        let download_dir = get_download_dir();
+        let (final_path, mut dst) = create_unique_file(&download_dir, &safe_name)
+            .map_err(|e| format!("Failed to create destination file: {e}"))?;
+
+        let mut hasher = Sha256::new();
+        let mut total_written: u64 = 0;
+        let mut buf = vec![0u8; 64 * 1024];
+
+        for i in 0..total_chunks {
+            let Some(&(off, len)) = spans.get(&i) else {
+                drop(dst);
+                let _ = std::fs::remove_file(&final_path);
+                return Err("Missing chunk during assembly".into());
+            };
+            src.seek(SeekFrom::Start(off))
+                .map_err(|e| format!("Staging seek failed: {e}"))?;
+            let mut remaining = len;
+            while remaining > 0 {
+                let to_read = remaining.min(buf.len());
+                src.read_exact(&mut buf[..to_read])
+                    .map_err(|e| format!("Staging read failed: {e}"))?;
+                hasher.update(&buf[..to_read]);
+                dst.write_all(&buf[..to_read])
+                    .map_err(|e| format!("Destination write failed: {e}"))?;
+                total_written += to_read as u64;
+                remaining -= to_read;
+            }
+        }
+        dst.sync_all()
+            .map_err(|e| format!("Destination sync failed: {e}"))?;
+
+        let actual_sha = hex::encode(hasher.finalize()).to_lowercase();
+        if actual_sha != expected_sha256 {
+            drop(dst);
+            let _ = std::fs::remove_file(&final_path);
+            warn!(
+                "[File Transfer] SHA-256 checksum mismatch for {safe_name}: expected {} got {}",
+                expected_sha256, actual_sha
+            );
+            return Err("Checksum verification failed".into());
+        }
+        Ok((final_path, total_written))
+    })
+    .await;
+
+    let _ = std::fs::remove_file(&completed.staging_path);
+
+    match finalize_res {
+        Ok(Ok((final_path, file_len))) => {
             state.add_log(format!(
-                "[File Transfer] Received \"{file_name}\" ({file_len} bytes) -> {:?}",
-                final_path
+                "[File Transfer] Received \"{}\" ({file_len} bytes) -> {:?}",
+                completed.file_name, final_path
             ));
 
             let _ = notify_rust::Notification::new()
                 .summary("KyberPipe File Received")
-                .body(&format!("Saved \"{file_name}\" to Downloads"))
+                .body(&format!("Saved \"{}\" to Downloads", completed.file_name))
                 .appname("KyberPipe")
                 .show();
 
             crate::handlers::emit_app_event(
                 "file_received",
                 serde_json::json!({
-                    "file_name": file_name,
+                    "file_name": completed.file_name,
                     "file_size": file_len,
                     "path": final_path.to_string_lossy().to_string()
                 }),
             );
 
-            return serde_json::json!({
+            serde_json::json!({
                 "status": "ok",
                 "message": "File received and verified",
-                "file_name": file_name,
+                "file_name": completed.file_name,
                 "saved_path": final_path.to_string_lossy().to_string()
             })
             .to_string()
-            .into_bytes();
+            .into_bytes()
         }
-
-        return serde_json::json!({
-            "status": "ok",
-            "chunk_index": chunk_index,
-            "received": session.chunks.len(),
-            "total": session.total_chunks
-        })
-        .to_string()
-        .into_bytes();
+        Ok(Err(reason)) => serde_json::json!({"status": "error", "reason": reason})
+            .to_string()
+            .into_bytes(),
+        Err(_) => r#"{"status":"error","reason":"File assembly task failed"}"#
+            .to_string()
+            .into_bytes(),
     }
+}
 
-    serde_json::json!({"status":"error","reason":"Unknown file action"})
-        .to_string()
-        .into_bytes()
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_filename_rejects_traversal_and_nulls() {
+        assert_eq!(
+            sanitize_filename("../../etc/passwd").as_deref(),
+            Some("passwd")
+        );
+        assert_eq!(sanitize_filename(".."), None);
+        assert_eq!(sanitize_filename("."), None);
+        assert_eq!(sanitize_filename("bad\0name.txt"), None);
+        assert_eq!(
+            sanitize_filename("report.pdf").as_deref(),
+            Some("report.pdf")
+        );
+    }
 }

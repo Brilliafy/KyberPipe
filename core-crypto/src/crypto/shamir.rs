@@ -1,6 +1,7 @@
 use super::KyberError;
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use hkdf::Hkdf;
-use hmac::{Hmac, Mac};
+use hkdf::hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
@@ -347,7 +348,9 @@ pub fn split_secret_shamir_with_meta(
     // binds the split together (a share from a different split fails the MAC
     // because its key differs).
     let mut verify_key = [0u8; 32];
-    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut verify_key);
+    SystemRandom::new()
+        .fill(&mut verify_key)
+        .map_err(|_| KyberError::CryptoError("CSPRNG failure".into()))?;
     let mut result = Vec::with_capacity(n);
     for (i, data) in shares.into_iter().enumerate() {
         let share = ShamirShare {

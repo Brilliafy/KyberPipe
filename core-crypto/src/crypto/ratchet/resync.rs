@@ -88,10 +88,10 @@ pub(crate) fn prune_skip_keys(
     budget: usize,
 ) {
     // First evict any stale generation that is not the current or previous one.
-    store.retain(|&(gen, _), _| {
-        gen == current_gen
-            || (current_gen > 0 && gen == current_gen - 1)
-            || (current_gen == u32::MAX && gen == u32::MAX)
+    store.retain(|&(generation, _), _| {
+        generation == current_gen
+            || (current_gen > 0 && generation == current_gen - 1)
+            || (current_gen == u32::MAX && generation == u32::MAX)
     });
     while store.len() > budget {
         let oldest = *store.keys().min().unwrap_or(&(0, 0));
@@ -117,6 +117,7 @@ pub(crate) fn prune_skip_keys(
 /// frame can still be delivered).
 pub(crate) fn try_decrypt_with_cached_key(
     store: &mut SkipKeyMap,
+    aead_alg: crate::crypto::AeadAlgorithm,
     nonce_gen: u32,
     seq: u64,
     nonce: &[u8; 12],
@@ -127,7 +128,7 @@ pub(crate) fn try_decrypt_with_cached_key(
         return Ok(None);
     };
     // AEAD verification FIRST — consume the key only after it authenticates.
-    let plaintext = super::super::decrypt_chacha20(&cached_key, nonce, ciphertext, aad)?;
+    let plaintext = super::super::decrypt_aead(aead_alg, &cached_key, nonce, ciphertext, aad)?;
     store.remove(&(nonce_gen, seq));
     Ok(Some(plaintext))
 }

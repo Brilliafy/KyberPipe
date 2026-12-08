@@ -1,4 +1,4 @@
-use super::super::{encapsulate_hybrid, generate_hybrid_keypair, HybridKemResult, KyberError};
+use super::super::{HybridKemResult, KyberError, encapsulate_hybrid, generate_hybrid_keypair};
 use super::state::DoubleRatchetState;
 use hkdf::Hkdf;
 use sha2::Sha256;

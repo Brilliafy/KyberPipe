@@ -11,9 +11,12 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import java.util.ArrayList
 
 data class NotificationEvent(
@@ -173,17 +176,20 @@ class NotificationHook : NotificationListenerService() {
             }
         }
 
-        /// Send media payload over QUIC via UniFFI bindings instead of HTTP/TCP.
-        /// Uses stream type 0x03 (STREAM_MEDIA).
-        fun quicSendMedia(scope: CoroutineScope, hostIp: String, payload: String) {
-            // Launch on IO dispatcher to avoid blocking the NotificationListenerService thread.
-            // Blocking here causes ANR when the QUIC connection is slow or unreachable.
-            scope.launch {
+        private var mediaDebounceJob: Job? = null
+
+        /// Coalesce rapid media-notification updates into an 80ms window and
+        /// transmit over iroh mesh stream 0x03 (STREAM_MEDIA).
+        fun quicSendMedia(scope: CoroutineScope, targetEndpointId: String, payload: String) {
+            mediaDebounceJob?.cancel()
+            mediaDebounceJob = scope.launch {
+                delay(80L)
+                if (!isActive) return@launch
                 try {
-                    val result = uniffi.core_crypto.quicSendAndRecv(0x03.toUByte(), payload)
-                    Log.d("KyberpipeMedia", "QUIC media sync response: $result")
+                    val result = uniffi.core_crypto.quicSendAndRecvTo(targetEndpointId, 0x03.toUByte(), payload)
+                    Log.d("KyberpipeMedia", "Mesh media sync response: $result")
                 } catch (e: Exception) {
-                    Log.e("KyberpipeMedia", "QUIC media sync failed: ${e.message}")
+                    Log.e("KyberpipeMedia", "Mesh media sync failed: ${e.message}")
                 }
             }
         }
@@ -411,9 +417,9 @@ class NotificationHook : NotificationListenerService() {
                     .put("actions", org.json.JSONArray(mediaActions))
 
                 val jsonStr = jsonMedia.toString()
-                val hostIp = settings.pairedHostIp
+                val targetEndpointId = settings.pairedEndpointId
                 val peer = settings.peerRatchetIdentity
-                if (hostIp.isNotEmpty() && peer.isNotEmpty()) {
+                if (targetEndpointId.isNotEmpty() && peer.isNotEmpty()) {
                     // Audit finding F7: the legacy session-key wire path is gone —
                     // encrypt with the ratchet (binary TLV). On failure, abort
                     // transmission — never fall back to plaintext.
@@ -427,7 +433,7 @@ class NotificationHook : NotificationListenerService() {
                         .put("tlv_b64", android.util.Base64.encodeToString(tlv, android.util.Base64.NO_WRAP))
                     ).toString()
                     Log.d("KyberpipeMedia", "Forwarding media payload for $pkg")
-                    quicSendMedia(serviceScope, hostIp, payload)
+                    quicSendMedia(serviceScope, targetEndpointId, payload)
                 }
             }
         }

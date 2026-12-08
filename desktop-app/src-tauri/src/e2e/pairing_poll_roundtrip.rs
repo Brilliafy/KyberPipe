@@ -3,21 +3,15 @@
 //! Extracted from the former `e2e.rs` monolith; the QUIC send/recv harness and
 //! the hermetic server-identity setup live in `super`.
 
-use super::{block_on_io_pub, hex_encode, reset_server_tls_identity, send_recv, send_recv_timeout};
+use super::{block_on_io_pub, hex_encode, reset_server_mesh_identity, send_recv};
 use crate::state::AppState;
+use core_crypto::network::{IrohMeshNode, MeshConfig};
 use core_crypto::quic_app::{QuicAppManager, STREAM_CLIPBOARD, STREAM_PAIRING, STREAM_POLL};
 use std::sync::Arc;
 
 #[test]
 fn pairing_poll_clipboard_roundtrip() {
-    // A stale keyless server cert from a previous run would make the audit-#4
-    // identity guard refuse to serve REGARDLESS of THIS test's own setup — make
-    // the server identity hermetic so the assertion below is meaningful.
-    reset_server_tls_identity();
-    // AUDIT F1: SettingsService now LOADS settings.json at startup, so a stale
-    // real-user settings file (is_paired, identity fields) would leak into
-    // this test and break the fresh-state assertions. Wipe the persisted
-    // app-data state so the test is hermetic.
+    reset_server_mesh_identity();
     if let Some(dirs) = directories::ProjectDirs::from("io", "github", "KyberPipe") {
         for name in [
             "settings.json",
@@ -27,134 +21,61 @@ fn pairing_poll_clipboard_roundtrip() {
             let _ = std::fs::remove_file(dirs.data_dir().join(name));
         }
     }
-    // Hermetic clipboard: the wire-level rekey crossing below must be
-    // deterministic. If the real OS clipboard has content, the desktop's own
-    // send chain crosses seq 100 during the test and, as the initiator,
-    // suppresses the client's rekey proposal (race outcome). Forcing an empty
-    // clipboard keeps the client's rekey the one that wins.
     crate::handlers::FORCE_EMPTY_CLIPBOARD.store(true, std::sync::atomic::Ordering::Release);
 
-    // ── Server side ─────────────────────────────────────────────────────────
     let state = Arc::new(AppState::default());
-    // Mandatory QR pairing nonce (audit finding #20): the server rejects every
-    // pairing request that does not echo the nonce it issued.
     state.issue_fresh_pairing_nonce();
     let pairing_nonce = state.get_pending_pairing_nonce();
-    // AUDIT F9: the QR payload the renderer builds must ALWAYS carry a 32-hex
-    // pairing nonce and a 64-hex server cert hash — assert both shapes here so
-    // a token-gate regression (or a dropped field) is caught at the wire level.
-    assert_eq!(
-        pairing_nonce.len(),
-        32,
-        "pairing nonce must be 32 hex chars (16 random bytes), got {pairing_nonce:?}"
-    );
-    let server_cert_hash = core_crypto::quic_server_cert_hash().unwrap_or_default();
-    assert_eq!(
-        server_cert_hash.len(),
-        64,
-        "server cert hash must be 64 hex chars (SHA-256), got {server_cert_hash:?}"
-    );
+    assert_eq!(pairing_nonce.len(), 32);
+
     let server_pair = core_crypto::generate_pq_keypair().expect("server keypair");
     state.set_keypair(Some(server_pair.clone()));
 
-    // Bind a real QUIC server endpoint on an ephemeral port.
-    let endpoint = block_on_io_pub(core_crypto::quic_app::QuicAppManager::bind_server(0))
-        .expect("server bind");
-    let server_port = endpoint.local_addr().expect("local addr").port();
-    let server_addr: std::net::SocketAddr = format!("127.0.0.1:{server_port}").parse().unwrap();
+    let srv_cfg = MeshConfig {
+        disable_relays_for_test: true,
+        ..Default::default()
+    };
+    let server_node =
+        block_on_io_pub(QuicAppManager::bind_server_with_config(srv_cfg)).expect("server bind");
+    let server_eid = server_node.endpoint_id_string();
+    let server_direct_addrs = server_node.direct_addrs();
+    assert!(!server_eid.is_empty());
 
-    // Run the REAL dispatch loop (same code the production sync server uses)
-    // on a dedicated thread; a oneshot lets the test stop it cleanly.
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
     let dispatch_state = state.clone();
+    let dispatch_node = server_node.clone();
     let dispatch = std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
             .expect("dispatch runtime");
         rt.block_on(crate::sync_server::run_server_dispatch(
-            endpoint,
+            dispatch_node,
             dispatch_state,
             Some(stop_rx),
         ));
     });
-    // Give the accept loop a moment to start.
     std::thread::sleep(std::time::Duration::from_millis(200));
 
-    // ── Client side (simulating the Android app) ────────────────────────────
     let client_pair = core_crypto::generate_pq_keypair().expect("client keypair");
-
-    // Per-install client identity certificate (audit finding #8): the server
-    // pins its hash during pairing and authorizes every post-pairing stream by
-    // certificate — never by IP.
-    let client_identity =
-        core_crypto::generate_client_identity_cert().expect("client identity cert");
-    // Build rustls client-cert material (constructed per-connect; PrivateKeyDer
-    // is not Clone).
-    let client_certs = || -> Option<(
-        Vec<rustls::pki_types::CertificateDer<'static>>,
-        rustls::pki_types::PrivateKeyDer<'static>,
-    )> {
-        Some((
-            vec![rustls::pki_types::CertificateDer::from(client_identity.cert_der.clone())],
-            rustls::pki_types::PrivateKeyDer::Pkcs8(client_identity.key_der.clone().into()),
-        ))
+    let cli_cfg = MeshConfig {
+        disable_relays_for_test: true,
+        ..Default::default()
     };
+    let client_node = block_on_io_pub(IrohMeshNode::bind(cli_cfg, None)).expect("client bind");
+    client_node
+        .register_peer_hints(&server_eid, None, &server_direct_addrs)
+        .expect("register server hints");
+    let client_eid = client_node.endpoint_id_string();
 
-    // 1) KEM: encapsulate to the server's public keys.
     let kem = core_crypto::encapsulate_pq_secret(
         server_pair.x25519_pk.clone(),
         server_pair.mlkem_pk.clone(),
     )
     .expect("client KEM");
 
-    // AUDIT FINDING #1 (CRITICAL, regression): the bootstrap pairing
-    // connection MUST present the client identity certificate. The defect was
-    // that the Android app connected cert-less at pairing time, so the desktop
-    // recorded an EMPTY TLS-observed peer cert hash, the pin/map/mTLS-rebind
-    // block in perform_sas_confirmation was skipped, and every post-pairing
-    // stream was rejected against an empty pinned set ("paired but nothing
-    // syncs"). Drive the exact defective path here: a cert-less connection
-    // submitting a valid KEM handshake must be REJECTED loudly (before the
-    // rate limiter, so it does not consume the legitimate peer's budget), not
-    // silently admitted to a SAS-pending state that can never sync.
-    {
-        let cert_less_conn = block_on_io_pub(QuicAppManager::connect(server_addr, None, None))
-            .expect("cert-less QUIC connect");
-        let cert_less_body = serde_json::json!({
-            "name": "E2E Cert-Less Phone",
-            "ciphertext_hex": hex_encode(&kem.ciphertext),
-            "client_pk_hex": hex_encode(&client_pair.mlkem_pk),
-            "client_x25519_pk_hex": hex_encode(&client_pair.x25519_pk),
-            "pairing_nonce_hex": pairing_nonce,
-        })
-        .to_string()
-        .into_bytes();
-        let cert_less_resp = send_recv(&cert_less_conn, STREAM_PAIRING, &cert_less_body);
-        let cert_less_json: serde_json::Value =
-            serde_json::from_slice(&cert_less_resp).expect("cert-less pairing response");
-        assert_eq!(
-            cert_less_json["reason"].as_str(),
-            Some("Client certificate required for pairing"),
-            "cert-less pairing must be rejected loudly, got: {cert_less_json}"
-        );
-        assert!(
-            !state.settings.lock().is_paired,
-            "cert-less pairing must never reach the paired state"
-        );
-        drop(cert_less_conn);
-    }
+    let conn = block_on_io_pub(client_node.connect_peer(&server_eid)).expect("client iroh connect");
 
-    // 2) Connect over QUIC, PRESENTING the client identity certificate.
-    let conn = block_on_io_pub(QuicAppManager::connect(server_addr, None, client_certs()))
-        .expect("client QUIC connect");
-
-    // 3) STREAM_PAIRING with the pairing payload (mirrors Android's JSON,
-    // including the client cert hash so the server pins OUR identity).
-    // AUDIT FINDING #10: the phone-side SAS echo is MANDATORY — the desktop
-    // rejects a pairing request whose `sas_hex` does not equal the SAS it
-    // computed from the same KEM shared secret. Compute the SAS up front and
-    // embed it, exactly like the Android pairing flow does.
     let sas = core_crypto::generate_sas_code(
         server_pair.mlkem_pk.clone(),
         client_pair.mlkem_pk.clone(),
@@ -166,7 +87,7 @@ fn pairing_poll_clipboard_roundtrip() {
         "ciphertext_hex": hex_encode(&kem.ciphertext),
         "client_pk_hex": hex_encode(&client_pair.mlkem_pk),
         "client_x25519_pk_hex": hex_encode(&client_pair.x25519_pk),
-        "cert_hash_hex": client_identity.sha256_hex,
+        "cert_hash_hex": client_eid,
         "pairing_nonce_hex": pairing_nonce,
         "sas_hex": sas,
     })
@@ -180,103 +101,43 @@ fn pairing_poll_clipboard_roundtrip() {
         "server must accept the KEM and move to SAS-pending, got: {resp_json}"
     );
 
-    // 4) SAS: both sides compute it independently from the same inputs.
-    // (Computed above for the phone-side echo; verify it matches the server's.)
     let stored_sas = state.get_sas_code();
-    assert_eq!(
-        sas, stored_sas,
-        "client-computed SAS must equal the server's"
-    );
+    assert_eq!(sas, stored_sas);
 
-    // 5) Confirm the SAS (server-side promotion, driven without the Tauri
-    // layer). This pins the client cert and REBINDS the server with mTLS on
-    // the same port.
     block_on_io_pub(crate::commands::pairing::perform_sas_confirmation(
         &state,
         sas,
         "E2E Phone".to_string(),
     ))
     .expect("SAS confirmation");
-    assert!(
-        state.settings.lock().is_paired,
-        "settings.is_paired must be promoted by the pairing handler"
-    );
-    assert_eq!(
-        state.get_paired_client_cert_hash(),
-        client_identity.sha256_hex,
-        "the client cert hash must be pinned during pairing"
-    );
+    assert!(state.settings.lock().is_paired);
+    assert_eq!(state.get_paired_client_cert_hash(), client_eid);
 
-    // AUDIT FINDING #2 (regression): the post-pairing mTLS rebind must take
-    // effect IMMEDIATELY — not "on next restart". The defect was that
-    // rebind_server re-bound the same 0.0.0.0:port while the old endpoint was
-    // still referenced, the second bind failed with EADDRINUSE, and the
-    // running endpoint kept serving with the pre-pairing accept-any verifier.
-    // In this quinn/rustls stack the TLS handshake's client-auth rejection is
-    // ASYNCHRONOUS (the server-side handshake stalls at the empty/foreign
-    // certificate while the client's `connect()` may already have returned) —
-    // so the observable post-pairing guarantee is at the data plane: a
-    // cert-less or wrong-cert reconnect must NOT complete a stream round-trip
-    // through the dispatch loop, while a paired-cert reconnect MUST.
+    // Stranger EndpointId must be rejected by stream authorization post-pairing.
     {
-        // Give the dispatch loop a beat to re-acquire the rebound endpoint.
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        // 1) Cert-less reconnect — must not complete a poll round-trip.
-        if let Ok(cert_less) = block_on_io_pub(QuicAppManager::connect(server_addr, None, None)) {
-            let poll = send_recv_timeout(&cert_less, STREAM_POLL, b"", 2_000);
-            assert!(
-                poll.is_none(),
-                "a cert-less reconnect MUST be rejected post-pairing: got a poll response {poll:?}"
-            );
-            drop(cert_less);
-        }
-        // 2) Unrelated-cert reconnect — must not complete a poll round-trip.
-        let stranger_cert =
-            core_crypto::generate_client_identity_cert().expect("stranger identity cert");
-        let stranger_certs = || -> Option<(
-            Vec<rustls::pki_types::CertificateDer<'static>>,
-            rustls::pki_types::PrivateKeyDer<'static>,
-        )> {
-            Some((
-                vec![rustls::pki_types::CertificateDer::from(stranger_cert.cert_der.clone())],
-                rustls::pki_types::PrivateKeyDer::Pkcs8(stranger_cert.key_der.clone().into()),
-            ))
+        let stranger_cfg = MeshConfig {
+            disable_relays_for_test: true,
+            ..Default::default()
         };
-        if let Ok(stranger) =
-            block_on_io_pub(QuicAppManager::connect(server_addr, None, stranger_certs()))
-        {
-            let poll = send_recv_timeout(&stranger, STREAM_POLL, b"", 2_000);
-            assert!(
-                poll.is_none(),
-                "a stranger-cert reconnect MUST be rejected post-pairing: got a poll response {poll:?}"
-            );
-            drop(stranger);
-        }
-        // 3) The PAIRED cert must still complete a poll round-trip.
-        if let Ok(paired_conn) =
-            block_on_io_pub(QuicAppManager::connect(server_addr, None, client_certs()))
-        {
-            let poll = send_recv_timeout(&paired_conn, STREAM_POLL, b"", 2_000);
-            assert!(
-                poll.is_some(),
-                "the paired cert must still complete a poll round-trip after the rebind"
-            );
-            drop(paired_conn);
-        }
+        let stranger_node =
+            block_on_io_pub(IrohMeshNode::bind(stranger_cfg, None)).expect("stranger bind");
+        stranger_node
+            .register_peer_hints(&server_eid, None, &server_direct_addrs)
+            .expect("stranger hints");
+        let stranger_conn = block_on_io_pub(stranger_node.connect_peer(&server_eid))
+            .expect("stranger outer connect");
+        let poll = send_recv(&stranger_conn, STREAM_POLL, b"");
+        let poll_json: serde_json::Value =
+            serde_json::from_slice(&poll).expect("stranger error response");
+        assert_eq!(poll_json["status"].as_str(), Some("error"));
+        drop(stranger_conn);
+        block_on_io_pub(stranger_node.close());
     }
 
-    // 6) Client initializes its ratchet (mirrors Android's handshake path).
-    // Audit finding #1: the ratchet's initial DH identity must be the client's
-    // OWN pairing keypair — the peer encapsulates rekey payloads to these public
-    // keys, so decapsulation must use the matching private keys. Passing a fresh
-    // unexchanged keypair (the legacy `ratchet_init_session` behaviour) would
-    // permanently desync the session at the first rekey boundary.
-    // The raw-secrets UniFFI export is cfg(test)-gated (audit KYP-2026-02 #25);
-    // this e2e calls the Rust-internal impl directly with the same semantics.
     core_crypto::ratchet_ffi::ratchet_init_session_with_keypair_impl(
         &hex_encode(&server_pair.mlkem_pk),
         &kem.shared_secret,
-        false, // client is the responder
+        false,
         Some((
             client_pair.x25519_pk.clone(),
             zeroize::Zeroizing::new(client_pair.x25519_sk.clone()),
@@ -287,12 +148,6 @@ fn pairing_poll_clipboard_roundtrip() {
         Some(&server_pair.mlkem_pk),
     )
     .expect("client ratchet init");
-
-    // 7) The mTLS rebind dropped the old connection — reconnect WITH the
-    // client cert to the same address (the rebind preserved the port).
-    std::thread::sleep(std::time::Duration::from_millis(300));
-    let conn = block_on_io_pub(QuicAppManager::connect(server_addr, None, client_certs()))
-        .expect("client re-connect after mTLS rebind");
 
     // 8) STREAM_POLL: the paired peer may poll and receives pairing state.
     let poll = send_recv(&conn, STREAM_POLL, b"");
@@ -394,11 +249,10 @@ fn pairing_poll_clipboard_roundtrip() {
                 .unwrap_or_else(|e| panic!("client decrypt of rekey ack failed: {e}"));
             let msg = core_crypto::packets::KyberMessage::from_json(&String::from_utf8_lossy(&pt))
                 .expect("ack packet");
-            if let core_crypto::packets::KyberMessage::RekeyAck { seq } = msg {
-                if core_crypto::ratchet_process_rekey_ack(client_peer.clone(), seq).unwrap_or(false)
-                {
-                    crossed_rekeys += 1;
-                }
+            if let core_crypto::packets::KyberMessage::RekeyAck { seq } = msg
+                && core_crypto::ratchet_process_rekey_ack(client_peer.clone(), seq).unwrap_or(false)
+            {
+                crossed_rekeys += 1;
             }
         }
         // Keep the client's receive chain aligned with the server's send chain
@@ -426,27 +280,14 @@ fn pairing_poll_clipboard_roundtrip() {
     // Signal the dispatch loop to stop and join the thread so the test process
     // exits cleanly (no lingering runtime holding the binary open).
     let _ = stop_tx.send(());
-    // Drop the client connection so its quinn driver task finishes; the server
-    // endpoint is held by the process-global static, so release it too.
     drop(conn);
+    block_on_io_pub(client_node.close());
     let _ = core_crypto::quic_app::release_server_endpoint_for_tests();
-    // Join with a generous bound — the dispatch loop breaks on the oneshot and
-    // the per-connection tasks abort when the thread's runtime drops.
-    // HARD join (audit follow-up): the previous `join_timeout(20s)` silently
-    // gave up if the dispatch thread ran long, letting its non-daemon runtime
-    // workers keep the test binary open forever (the CI hang). The dispatch is
-    // designed to exit on `stop` — the accept loop breaks on the oneshot and
-    // dropping the runtime aborts the per-connection tasks — so a blocking
-    // join is correct and makes any linger a visible teardown failure instead
-    // of an invisible post-assertions hang.
     let _ = dispatch.join();
-    // Stop the shared IO runtime (bounded blocking) so its worker threads do
-    // not keep the test process alive after the assertions complete.
+    if let Ok(n) = Arc::try_unwrap(server_node) {
+        block_on_io_pub(n.close());
+    }
     core_crypto::shutdown_io_runtime();
-    // Also shut down the FFI runtime (if any test path created it) and the
-    // background persistence writer (created by the first save_settings call)
-    // — both keep non-daemon threads alive and would otherwise hang the
-    // process after the tests pass.
     core_crypto::shutdown_ffi_runtime();
     crate::state::shutdown_persist_for_tests();
 }

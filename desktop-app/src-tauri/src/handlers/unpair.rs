@@ -77,6 +77,7 @@ pub(crate) async fn handle_unpair(s: Arc<AppState>, peer_cert_hash: String, peer
         // AUDIT F16: tear down any running tor daemon on unpair — its onion
         // service was created for THIS pairing and must not outlive it.
         s.stop_tor();
+        crate::commands::stop_mdns_internal(&s);
         // Clear all cryptographic state
         s.set_session_key(SecureString::new(String::new()));
         s.clear_all_pairing();
@@ -98,7 +99,7 @@ pub(crate) async fn handle_unpair(s: Arc<AppState>, peer_cert_hash: String, peer
         // uses now runs here, so unpair and self-destruct share one
         // wipe_keyring contract.
         crate::ratchet_store::wipe_keyring_entries();
-        core_crypto::network::tls_config::store_tofu_cert_hash(String::new());
+        core_crypto::quic_app::clear_allowed_peer_ids();
         crate::ratchet_store::clear_ratchet_store();
         s.set_connection_status("DISCONNECTED".to_string());
         s.set_connection_method("None".to_string());
