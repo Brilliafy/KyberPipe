@@ -296,6 +296,7 @@ async fn build_poll_response(
     peer_id: &str,
     base: serde_json::Value,
     need_sync: bool,
+    relayed: bool,
     body: Vec<u8>,
 ) -> serde_json::Value {
     let peer = peer_id.to_string();
@@ -303,17 +304,19 @@ async fn build_poll_response(
     // All blocking I/O (OS clipboard read + keyring + full-file persistence)
     // AND all ratchet-mutating work is delegated to the tokio blocking pool,
     // sized independently of the 2-worker IO accept-loop runtime (audit #8).
-    let (latest_clip_encrypted, ack_bin, sync_bin) = tokio::task::spawn_blocking(move || {
+    let (auth_sync_ok, latest_clip_encrypted, ack_bin, sync_bin) = tokio::task::spawn_blocking(move || {
         // 1. Consumer for the Synchronize recovery path (audit finding #4):
         // the peer sends its send counter as a RATCHET-ENCRYPTED Synchronize
         // packet. Only an authenticated, verified Synchronize can trigger a
         // resync; the plaintext counter is never acted on. The core
         // additionally refuses resync across an unconsumed pending rekey,
         // enforces a persisted cumulative budget, and rate-limits per peer.
+        let mut sync_authenticated = false;
         if !peer.is_empty() {
             if let Some(data) = peer_sync_packet(&body) {
                 match core_crypto::ratchet_process_synchronize(peer.clone(), data) {
                     Ok(skipped) => {
+                        sync_authenticated = true;
                         if skipped > 0 {
                             tracing::info!(
                                 "[Sync] Authenticated Synchronize from {peer} advanced receive chain by {skipped}"
@@ -324,6 +327,9 @@ async fn build_poll_response(
                         tracing::info!("[Sync] Synchronize from {peer} not applied: {e}");
                     }
                 }
+            }
+            if relayed && need_sync && !sync_authenticated {
+                return (false, serde_json::Value::Null, None, None);
             }
             // 2. Consumer for the phone's outbound RekeyAck (audit finding
             // #1): the phone attaches its encrypted ack of OUR outgoing
@@ -341,6 +347,8 @@ async fn build_poll_response(
                     }
                 }
             }
+        } else if relayed && need_sync {
+            return (false, serde_json::Value::Null, None, None);
         }
 
         // 3. Clipboard read + encrypt + persistence (blocking).
@@ -418,10 +426,17 @@ async fn build_poll_response(
             None
         };
 
-        (latest_clip_encrypted, ack_bin, sync_bin)
+        (true, latest_clip_encrypted, ack_bin, sync_bin)
     })
     .await
-    .unwrap_or((serde_json::Value::Null, None, None));
+    .unwrap_or((true, serde_json::Value::Null, None, None));
+
+    if !auth_sync_ok {
+        return serde_json::json!({
+            "status": "error",
+            "reason": "Relayed need_sync requires authenticated sync TLV"
+        });
+    }
 
     let mut resp = base;
     // AUDIT FINDING #18 (implicit cross-repo ordering contract): the poll
@@ -475,6 +490,23 @@ async fn build_poll_response(
 }
 
 pub(crate) async fn handle_poll(body: Vec<u8>, peer_id: String, s: Arc<AppState>) -> Vec<u8> {
+    handle_poll_inner(body, peer_id, s, false).await
+}
+
+pub(crate) async fn handle_relayed_poll(
+    body: Vec<u8>,
+    peer_id: String,
+    s: Arc<AppState>,
+) -> Vec<u8> {
+    handle_poll_inner(body, peer_id, s, true).await
+}
+
+async fn handle_poll_inner(
+    body: Vec<u8>,
+    peer_id: String,
+    s: Arc<AppState>,
+    relayed: bool,
+) -> Vec<u8> {
     sync_connection_state(&s);
     // AUDIT F12: `peer_id` is resolved per-CONNECTION from the TLS-observed
     // client cert hash, so a second paired device's poll never decrypts
@@ -491,8 +523,28 @@ pub(crate) async fn handle_poll(body: Vec<u8>, peer_id: String, s: Arc<AppState>
     // generating our ack/sync payloads) happens inside the single
     // spawn_blocking closure in build_poll_response — never on this accept-loop
     // async task.
-    let resp = build_poll_response(&peer_id, base, need_sync, body).await;
+    let resp = build_poll_response(&peer_id, base, need_sync, relayed, body).await;
     serde_json::to_string(&resp)
         .unwrap_or_default()
         .into_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn relayed_poll_rejects_unauthenticated_need_sync_bypasses() {
+        let state = Arc::new(AppState::default());
+        for payload in [
+            br#"{"need_sync":true}"#.as_slice(),
+            br#"{"need_sync":true,"sync":null}"#.as_slice(),
+            br#"{"need_sync":true,"sync":{}}"#.as_slice(),
+            br#"{"need_sync":true,"sync":{"tlv_b64":"AAAA"}}"#.as_slice(),
+        ] {
+            let resp = handle_relayed_poll(payload.to_vec(), "peer-id".into(), state.clone()).await;
+            let json: serde_json::Value = serde_json::from_slice(&resp).unwrap();
+            assert_eq!(json["status"].as_str(), Some("error"));
+        }
+    }
 }

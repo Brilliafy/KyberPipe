@@ -179,6 +179,7 @@ pub fn delete_connection(
         settings.is_paired = false;
         settings.paired_device_name = None;
         settings.paired_device_picture = None;
+        settings.tor_shield_enabled = false;
     }
     // AUDIT F1: clear the persisted pairing identity so a later boot cannot
     // rebuild a stale mTLS allowlist / peer map after delete_connection.

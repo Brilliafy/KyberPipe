@@ -76,17 +76,22 @@ pub(crate) async fn handle_unpair(s: Arc<AppState>, peer_cert_hash: String, peer
         super::IS_SESSION_KEY_AUTHENTICATED.store(false, std::sync::atomic::Ordering::Release);
         // AUDIT F16: tear down any running tor daemon on unpair — its onion
         // service was created for THIS pairing and must not outlive it.
-        s.stop_tor();
+        // Await directly instead of calling `s.stop_tor()` -> `block_on_io`,
+        // which would panic inside `IO_RUNTIME` and abort teardown mid-way.
+        s.stop_tor_async().await;
         crate::commands::stop_mdns_internal(&s);
         // Clear all cryptographic state
         s.set_session_key(SecureString::new(String::new()));
         s.clear_all_pairing();
-        {
+        let was_tor_enabled = {
             let mut settings = s.settings.lock();
+            let tor = settings.tor_shield_enabled;
             settings.is_paired = false;
             settings.paired_device_name = None;
             settings.paired_device_picture = None;
-        }
+            settings.tor_shield_enabled = false;
+            tor
+        };
         // AUDIT F1: clear the persisted pairing identity so a later boot cannot
         // rebuild a stale mTLS allowlist / peer map after an explicit unpair.
         s.clear_persisted_pairing_identity();
@@ -105,6 +110,10 @@ pub(crate) async fn handle_unpair(s: Arc<AppState>, peer_cert_hash: String, peer
         s.set_connection_method("None".to_string());
         s.set_connection_color("red".to_string());
         s.add_log("[Pairing] Primary device unpaired via QUIC — session state cleared".to_string());
+        if was_tor_enabled && core_crypto::quic_app::get_server_mesh_node().is_some() {
+            let cfg = crate::sync_server::build_server_mesh_config(&s);
+            let _ = core_crypto::quic_app::QuicAppManager::rebind_server_with_config(cfg).await;
+        }
     } else {
         // ── SECONDARY peer: keep the primary's global pairing + keyring ────
         // intact. Only this peer's session/store/watermark/mapping were removed
@@ -115,4 +124,42 @@ pub(crate) async fn handle_unpair(s: Arc<AppState>, peer_cert_hash: String, peer
         ));
     }
     s.save_settings();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stop_tor_async_on_io_runtime_completes_without_panic() {
+        let state = Arc::new(AppState::default());
+        core_crypto::block_on_io(async {
+            state.stop_tor_async().await;
+        });
+    }
+
+    #[test]
+    fn secondary_unpair_on_io_runtime_completes_without_panic() {
+        let state = Arc::new(AppState::default());
+        {
+            let mut s = state.settings.lock();
+            s.is_paired = true;
+        }
+        state.set_paired_client_cert_hash("primary-eid".to_string());
+        state.set_pairing_initiator_pk("primary-pk".to_string());
+        state.register_peer_cert_mapping("secondary-pk", "secondary-eid");
+
+        core_crypto::block_on_io(async {
+            handle_unpair(
+                state.clone(),
+                "secondary-eid".to_string(),
+                "secondary-eid".to_string(),
+            )
+            .await;
+        });
+
+        assert!(state.settings.lock().is_paired);
+        assert!(!state.is_authorized_peer_cert("secondary-eid"));
+        assert!(state.is_authorized_peer_cert("primary-eid"));
+    }
 }

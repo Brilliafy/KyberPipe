@@ -143,6 +143,21 @@ pub(crate) async fn handle_pairing(
             .to_string()
             .into_bytes();
     }
+    // QR nonce binding (audit finding #20): validate a pairing nonce was
+    // issued BEFORE transitioning phase or spawning the 180s timeout task so
+    // unauthenticated requests cannot spawn background tasks when no QR is open.
+    let expected_nonce = s.get_pending_pairing_nonce();
+    if expected_nonce.is_empty() {
+        s.add_log(
+            "[Pairing] Rejected: no pairing nonce has been issued — generate a pairing QR first"
+                .to_string(),
+        );
+        s.fail_pairing();
+        return r#"{"status":"error","reason":"No pairing nonce issued"}"#
+            .to_string()
+            .into_bytes();
+    }
+
     // Audit finding #24: every pairing state change flows through the phase
     // transitions on PairingService — begin_pairing_attempt resets the
     // per-attempt fields (and preserves the mandatory QR nonce).
@@ -181,25 +196,6 @@ pub(crate) async fn handle_pairing(
     s.set_pending_client_cert_hash(peer_cert_hash.clone());
     if let Some(ip) = peer_ip {
         s.set_paired_peer_ip(ip.to_string());
-    }
-
-    // QR nonce binding (audit finding #20): the phone must echo the nonce this
-    // desktop issued when it generated the pairing QR. An attacker who races
-    // the legitimate device cannot know the nonce, so blind pairing-slot
-    // hijack is defeated. The nonce is MANDATORY: a missing nonce (no QR was
-    // ever generated, or it was cleared) rejects the pairing outright — the
-    // old empty-nonce skip let any LAN peer with the desktop's public keys
-    // complete a KEM handshake before a QR existed.
-    let expected_nonce = s.get_pending_pairing_nonce();
-    if expected_nonce.is_empty() {
-        s.add_log(
-            "[Pairing] Rejected: no pairing nonce has been issued — generate a pairing QR first"
-                .to_string(),
-        );
-        s.fail_pairing();
-        return r#"{"status":"error","reason":"No pairing nonce issued"}"#
-            .to_string()
-            .into_bytes();
     }
 
     // AUDIT #12 (binary pairing frame): the nonce check previously parsed the

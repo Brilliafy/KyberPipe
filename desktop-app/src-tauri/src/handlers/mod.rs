@@ -22,6 +22,7 @@ pub(crate) use pairing::{DESKTOP_SESSION_KEY_HANDLE, handle_pairing};
 pub(crate) use poll::FORCE_EMPTY_CLIPBOARD;
 pub(crate) use poll::{
     clear_all_last_persisted_state, clear_last_persisted_state_for_peer, handle_poll,
+    handle_relayed_poll,
 };
 pub(crate) use sms::handle_sms;
 pub(crate) use unpair::handle_unpair;

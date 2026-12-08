@@ -3,9 +3,9 @@
 
 use crate::error::KyberError;
 use crate::network::iroh_mesh::{
-    IrohMeshNode, MeshConfig, MeshPathInfo, RelayForwardEnvelope, STREAM_RELAY_FORWARD,
-    forward_attributed_envelope, is_allowed_direct_candidate, recv_mesh_body, recv_mesh_header,
-    send_mesh_frame,
+    IrohMeshNode, MAX_MESH_FRAME_BYTES, MeshConfig, MeshPathInfo, RelayForwardEnvelope,
+    STREAM_RELAY_FORWARD, forward_attributed_envelope, is_allowed_direct_candidate,
+    is_allowed_relay_inner_stream, recv_mesh_body, recv_mesh_header, send_mesh_frame,
 };
 use crate::network::tor_proxy;
 use iroh::endpoint::Connection;
@@ -505,6 +505,11 @@ pub async fn quic_send_relay_forward_impl(
     inner_stream_type: u8,
     encrypted_payload: &[u8],
 ) -> Result<Vec<u8>, KyberError> {
+    if !is_allowed_relay_inner_stream(inner_stream_type) {
+        return Err(KyberError::NetworkError(
+            "Stream type is not permitted for blind relay forwarding".into(),
+        ));
+    }
     let node = ensure_client_mesh_node().await?;
     let env = RelayForwardEnvelope {
         target_endpoint_id: target_endpoint_id.to_string(),
@@ -512,13 +517,19 @@ pub async fn quic_send_relay_forward_impl(
         inner_stream_type,
         e2e_payload_hex: hex::encode(encrypted_payload),
     };
+    let encoded =
+        serde_json::to_vec(&env).map_err(|e| KyberError::SerializationError(e.to_string()))?;
+    if encoded.len() > MAX_MESH_FRAME_BYTES {
+        return Err(KyberError::NetworkError(format!(
+            "RelayForwardEnvelope ({} bytes) exceeds {MAX_MESH_FRAME_BYTES}-byte frame cap",
+            encoded.len()
+        )));
+    }
     let conn = node.connect_peer(relay_peer_id).await?;
     let (mut send, mut recv) = conn
         .open_bi()
         .await
         .map_err(|e| KyberError::NetworkError(format!("Relay forward open_bi failed: {e}")))?;
-    let encoded =
-        serde_json::to_vec(&env).map_err(|e| KyberError::SerializationError(e.to_string()))?;
     send_mesh_frame(&mut send, STREAM_RELAY_FORWARD, &encoded).await?;
     send.finish()
         .map_err(|e| KyberError::NetworkError(format!("Relay forward finish failed: {e}")))?;

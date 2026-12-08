@@ -84,7 +84,8 @@ object PairingManager {
     }
 
     /// Validate a relay URL: must use HTTPS, have a non-empty host without userinfo,
-    /// and avoid localhost, `.local`, `.onion`, or private/link-local literal IPs.
+    /// and avoid localhost, `.local`, `.internal`, `.onion`, non-canonical IPv4,
+    /// or private/CGNAT/loopback/link-local/reserved literal IPs.
     internal fun isValidRelayUrl(rawUrl: String): Boolean {
         val trimmed = rawUrl.trim()
         if (trimmed.isEmpty()) return true
@@ -94,14 +95,30 @@ object PairingManager {
             if (!uri.userInfo.isNullOrEmpty()) return false
             val host = uri.host?.trimEnd('.')?.lowercase() ?: return false
             if (host.isEmpty() || host == "localhost" || host.endsWith(".localhost")
-                || host.endsWith(".local") || host.endsWith(".onion")
+                || host.endsWith(".local") || host.endsWith(".internal")
+                || host == "onion" || host.endsWith(".onion")
             ) {
                 return false
             }
+            if (isNonCanonicalIpv4(host)) return false
             if (isDisallowedIpLiteral(host)) return false
             true
         } catch (_: Exception) {
             false
+        }
+    }
+
+    private fun isNonCanonicalIpv4(host: String): Boolean {
+        val trimmed = host.removePrefix("[").removeSuffix("]").trimEnd('.')
+        if (trimmed.isEmpty() || trimmed.contains(':')) return false
+        val parts = trimmed.split('.')
+        if (parts.isEmpty() || parts.size > 4) return false
+        val allNumeric = parts.all { p ->
+            p.isNotEmpty() && (p.startsWith("0x", ignoreCase = true) || p.all { it in '0'..'9' })
+        }
+        if (!allNumeric) return false
+        return parts.size < 4 || parts.any { p ->
+            p.startsWith("0x", ignoreCase = true) || (p.length > 1 && p.startsWith('0'))
         }
     }
 
@@ -115,13 +132,27 @@ object PairingManager {
             val addr = InetAddress.getByName(stripped)
             if (addr.isLoopbackAddress || addr.isAnyLocalAddress
                 || addr.isLinkLocalAddress || addr.isMulticastAddress
+                || addr.isSiteLocalAddress
             ) {
                 return true
             }
-            if (addr is Inet6Address) {
+            if (addr is Inet4Address) {
                 val b = addr.address
-                val isUniqueLocal = (b[0].toInt() and 0xfe) == 0xfc
-                if (isUniqueLocal) return true
+                val b0 = b[0].toInt() and 0xFF
+                val b1 = b[1].toInt() and 0xFF
+                // 0.0.0.0/8, CGNAT 100.64.0.0/10, 240.0.0.0/4 reserved
+                if (b0 == 0 || (b0 == 100 && (b1 and 0xC0) == 64) || (b0 and 0xF0) == 240) {
+                    return true
+                }
+            } else if (addr is Inet6Address) {
+                val b = addr.address
+                val seg0 = ((b[0].toInt() and 0xFF) shl 8) or (b[1].toInt() and 0xFF)
+                val seg1 = ((b[2].toInt() and 0xFF) shl 8) or (b[3].toInt() and 0xFF)
+                val isUniqueLocal = (b[0].toInt() and 0xFE) == 0xFC
+                val isNat64 = seg0 == 0x0064 && seg1 == 0xFF9B
+                val is6to4 = seg0 == 0x2002
+                val isTeredoOrDoc = seg0 == 0x2001 && (seg1 == 0x0000 || seg1 == 0x0DB8 || seg1 == 0x0002)
+                if (isUniqueLocal || isNat64 || is6to4 || isTeredoOrDoc) return true
             }
             false
         } catch (_: Exception) {
@@ -206,9 +237,10 @@ object PairingManager {
                 Log.w(TAG, "Refused invalid peer relay URL")
                 return false
             }
-            val effectiveRelay = requestedRelay
-                ?: settings.customRelayUrl.trim().takeIf { it.isNotEmpty() && isValidRelayUrl(it) }
-            val effectiveHints = if (settings.directP2pEnabled) {
+            // Respect a user-pinned custom relay URL over a QR/link-supplied relay URL.
+            val userPinnedRelay = settings.customRelayUrl.trim().takeIf { it.isNotEmpty() && isValidRelayUrl(it) }
+            val effectiveRelay = userPinnedRelay ?: requestedRelay
+            val effectiveHints = if (settings.directP2pEnabled && !settings.torShieldEnabled) {
                 val validInput = directAddrs.filter { isSafeDirectHint(it) }
                 if (validInput.isNotEmpty()) {
                     validInput
