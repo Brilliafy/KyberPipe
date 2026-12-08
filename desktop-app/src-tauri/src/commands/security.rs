@@ -384,6 +384,7 @@ pub fn trigger_panic_self_destruct(
         settings.is_paired = false;
         settings.paired_device_name = None;
         settings.paired_device_picture = None;
+        settings.tor_shield_enabled = false;
     }
     // AUDIT F1: clear the persisted pairing identity so a later boot cannot
     // rebuild a stale mTLS allowlist / peer map after self-destruct.

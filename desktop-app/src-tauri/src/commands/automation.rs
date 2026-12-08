@@ -162,33 +162,38 @@ fn native_https_fetch(
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                 Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                    return extract_http_body(&response);
+                    return Err("HTTPS stream terminated unexpectedly before TLS close".into());
                 }
                 Err(e) => return Err(format!("HTTPS read error: {e}")),
             }
         }
-        // Drive the TLS state machine. This blocks on the socket up to the
-        // read timeout; a timeout (WouldBlock) means no further data arrived
-        // within the window — treat the (connection-close) response as done.
+        // Drive the TLS state machine. Fail closed on read timeout or
+        // ungraceful EOF instead of returning a truncated response.
         match conn.complete_io(&mut stream) {
             Ok((0, 0)) => {
                 return extract_http_body(&response);
             }
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                return extract_http_body(&response);
+                return Err("HTTPS response timed out before completion".into());
             }
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                return extract_http_body(&response);
+                return Err("HTTPS connection closed before TLS close_notify".into());
             }
             Err(e) => return Err(format!("HTTPS I/O error: {e}")),
         }
     }
 }
 
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
 fn extract_http_body(response: &[u8]) -> Result<String, String> {
-    let response_str = String::from_utf8_lossy(response);
-    let status_line = response_str.lines().next().unwrap_or("");
+    let header_end = find_bytes(response, b"\r\n\r\n")
+        .ok_or_else(|| "No HTTP body found in response".to_string())?;
+    let header_str = String::from_utf8_lossy(&response[..header_end]);
+    let status_line = header_str.lines().next().unwrap_or("");
     let status_code: Option<u16> = status_line
         .split_whitespace()
         .nth(1)
@@ -200,46 +205,53 @@ fn extract_http_body(response: &[u8]) -> Result<String, String> {
         None => return Err("Invalid HTTP status line".into()),
     }
 
-    if let Some(body_start) = response_str.find("\r\n\r\n") {
-        let headers = &response_str[..body_start];
-        let raw_body = response_str[body_start + 4..].trim();
-        let is_chunked = headers.lines().any(|line| {
-            line.split_once(':').is_some_and(|(name, val)| {
-                name.trim().eq_ignore_ascii_case("transfer-encoding")
-                    && val.to_ascii_lowercase().contains("chunked")
-            })
-        });
-        if is_chunked {
-            decode_chunked_body(raw_body)
-        } else {
-            Ok(raw_body.to_string())
-        }
+    let is_chunked = header_str.lines().any(|line| {
+        line.split_once(':').is_some_and(|(name, val)| {
+            name.trim().eq_ignore_ascii_case("transfer-encoding")
+                && val.to_ascii_lowercase().contains("chunked")
+        })
+    });
+    let raw_body = &response[header_end + 4..];
+    if is_chunked {
+        decode_chunked_body_bytes(raw_body)
     } else {
-        Err("No HTTP body found in response".into())
+        Ok(String::from_utf8_lossy(raw_body).trim().to_string())
     }
 }
 
-fn decode_chunked_body(raw: &str) -> Result<String, String> {
-    let mut out = String::new();
+fn decode_chunked_body_bytes(raw: &[u8]) -> Result<String, String> {
+    let mut out = Vec::new();
     let mut rest = raw;
     while !rest.is_empty() {
-        let (size_line, after_line) = match rest.split_once("\r\n") {
-            Some(parts) => parts,
-            None => return Err("Malformed chunked HTTP response".into()),
-        };
+        let line_end = find_bytes(rest, b"\r\n")
+            .ok_or_else(|| "Malformed chunked HTTP response".to_string())?;
+        let size_line = std::str::from_utf8(&rest[..line_end])
+            .map_err(|_| "Non-UTF-8 chunk size in HTTP response".to_string())?;
         let size_hex = size_line.split(';').next().unwrap_or("").trim();
         let size = usize::from_str_radix(size_hex, 16)
             .map_err(|_| "Invalid chunk size in HTTP response".to_string())?;
         if size == 0 {
-            return Ok(out.trim().to_string());
+            return Ok(String::from_utf8_lossy(&out).trim().to_string());
         }
-        if after_line.len() < size + 2 {
+        let after_line = &rest[line_end + 2..];
+        let end = size
+            .checked_add(2)
+            .ok_or_else(|| "Chunk size overflow in HTTP response".to_string())?;
+        if after_line.len() < end {
             return Err("Truncated chunked HTTP response".into());
         }
-        out.push_str(&after_line[..size]);
-        rest = &after_line[size + 2..];
+        if &after_line[size..end] != b"\r\n" {
+            return Err("Malformed chunk terminator in HTTP response".into());
+        }
+        if out.len().saturating_add(size) > MAX_FEED_RESPONSE_BYTES {
+            return Err(format!(
+                "Chunked feed response exceeded limit of {MAX_FEED_RESPONSE_BYTES} bytes"
+            ));
+        }
+        out.extend_from_slice(&after_line[..size]);
+        rest = &after_line[end..];
     }
-    Ok(out.trim().to_string())
+    Ok(String::from_utf8_lossy(&out).trim().to_string())
 }
 
 fn native_http_fetch(url: &str) -> Result<String, String> {
@@ -369,5 +381,19 @@ mod tests {
         assert!(resolve_feed_endpoint("https://[::1]:443/api").is_err());
         assert!(resolve_feed_endpoint("https://[64:ff9b::127.0.0.1]:443/api").is_err());
         assert!(resolve_feed_endpoint("https://1.1.1.1:22/api").is_err());
+    }
+
+    #[test]
+    fn test_chunked_decode_handles_multibyte_utf8_and_overflow_safely() {
+        // Multi-byte UTF-8 ("é" is 2 bytes) + invalid UTF-8 byte 0xFF split across chunks
+        // must never panic on char boundary checks.
+        let mut resp = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        resp.extend_from_slice(b"2\r\n\xc3\xa9\r\n1\r\n\xff\r\n0\r\n\r\n");
+        let decoded = extract_http_body(&resp).expect("chunked utf-8/lossy bytes");
+        assert!(decoded.starts_with('é'));
+
+        // Huge chunk size (usize::MAX) must return an Err cleanly rather than wrap or panic.
+        let overflow = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\nabc\r\n0\r\n\r\n";
+        assert!(extract_http_body(overflow).is_err());
     }
 }

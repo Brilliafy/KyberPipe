@@ -387,9 +387,20 @@ impl AppState {
         self.network.set_connection(status, method, color);
     }
 
-    /// Stop any running embedded Arti Tor Metadata Shield proxy.
+    /// Stop any running embedded Arti Tor Metadata Shield proxy (sync-safe).
     pub fn stop_tor(&self) {
-        core_crypto::network_api::tor_shield_stop();
+        if tokio::runtime::Handle::try_current().is_ok() {
+            tokio::spawn(core_crypto::network::stop_tor_shield());
+        } else {
+            core_crypto::network_api::tor_shield_stop();
+        }
+        self.add_log("[Tor Shield] Stopped embedded Arti proxy".to_string());
+    }
+
+    /// Stop any running embedded Arti Tor Metadata Shield proxy asynchronously
+    /// (safe to await inside `IO_RUNTIME` without nesting `block_on_io`).
+    pub async fn stop_tor_async(&self) {
+        core_crypto::network::stop_tor_shield().await;
         self.add_log("[Tor Shield] Stopped embedded Arti proxy".to_string());
     }
 

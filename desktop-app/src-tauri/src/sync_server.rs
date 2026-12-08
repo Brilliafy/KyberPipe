@@ -6,8 +6,8 @@
 //! candidate registration.
 
 use crate::handlers::{
-    handle_clipboard, handle_file, handle_media, handle_pairing, handle_poll, handle_sms,
-    handle_unpair,
+    handle_clipboard, handle_file, handle_media, handle_pairing, handle_poll, handle_relayed_poll,
+    handle_sms, handle_unpair,
 };
 use crate::state::AppState;
 use core_crypto::network::{
@@ -31,7 +31,7 @@ const PAIRING_MAX_BODY_BYTES: usize = 16 * 1024;
 const STREAM_HEADER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const STREAM_BODY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const UNAUTHORIZED_STREAM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
-const UNPAIRED_STREAM_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+const UNPAIRED_STREAM_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const HANDSHAKE_ACCEPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 fn authorize_stream(
@@ -159,6 +159,12 @@ pub async fn run_server_dispatch(
     };
 
     let s = state.clone();
+    let on_relayed_poll = move |body: Vec<u8>, peer_id: String| -> BoxFuture<Vec<u8>> {
+        let s = s.clone();
+        Box::pin(handle_relayed_poll(body, peer_id, s))
+    };
+
+    let s = state.clone();
     let on_unpair = move |peer_endpoint_id: String, peer_ip: String| -> BoxFuture<()> {
         let s = s.clone();
         Box::pin(async move { handle_unpair(s, peer_endpoint_id, peer_ip).await })
@@ -168,6 +174,7 @@ pub async fn run_server_dispatch(
     let clipboard_cb = Arc::new(on_clipboard);
     let media_cb = Arc::new(on_media);
     let poll_cb = Arc::new(on_poll);
+    let relayed_poll_cb = Arc::new(on_relayed_poll);
     let unpair_cb = Arc::new(on_unpair);
     let sms_cb = Arc::new(on_sms);
     let file_cb = Arc::new(on_file);
@@ -206,6 +213,7 @@ pub async fn run_server_dispatch(
                 let clipboard_cb = clipboard_cb.clone();
                 let media_cb = media_cb.clone();
                 let poll_cb = poll_cb.clone();
+                let relayed_poll_cb = relayed_poll_cb.clone();
                 let unpair_cb = unpair_cb.clone();
                 let sms_cb = sms_cb.clone();
                 let file_cb = file_cb.clone();
@@ -252,7 +260,7 @@ pub async fn run_server_dispatch(
                             return;
                         };
                         if !is_paired {
-                            (p, 4usize, Some(UNPAIRED_STREAM_IDLE_TIMEOUT))
+                            (p, 2usize, Some(UNPAIRED_STREAM_IDLE_TIMEOUT))
                         } else {
                             (p, 1usize, Some(UNAUTHORIZED_STREAM_TIMEOUT))
                         }
@@ -299,6 +307,7 @@ pub async fn run_server_dispatch(
                             let clipboard_cb = clipboard_cb.clone();
                             let media_cb = media_cb.clone();
                             let poll_cb = poll_cb.clone();
+                            let relayed_poll_cb = relayed_poll_cb.clone();
                             let unpair_cb = unpair_cb.clone();
                             let sms_cb = sms_cb.clone();
                             let file_cb = file_cb.clone();
@@ -382,6 +391,11 @@ pub async fn run_server_dispatch(
                                 _ => return,
                             };
                             let peer_id = state.resolve_peer_for_cert_hash(&peer_endpoint_id);
+                            let mut ack_peer_id: Option<String> = if stream_type == STREAM_POLL && !peer_id.is_empty() {
+                                Some(peer_id.clone())
+                            } else {
+                                None
+                            };
                             let response = match stream_type {
                                 STREAM_PAIRING => QuicFrame {
                                     stream_type: STREAM_PAIRING,
@@ -531,6 +545,12 @@ pub async fn run_server_dispatch(
                                             br#"{"status":"error","reason":"Relay delivery target mismatch"}"#.to_vec()
                                         }
                                         Ok(env)
+                                            if env.sender_endpoint_id.trim()
+                                                == active_node.endpoint_id_string() =>
+                                        {
+                                            br#"{"status":"error","reason":"Self-spoofed relay delivery sender rejected"}"#.to_vec()
+                                        }
+                                        Ok(env)
                                             if !state.is_authorized_peer_cert(
                                                 env.sender_endpoint_id.trim(),
                                             ) =>
@@ -557,25 +577,11 @@ pub async fn run_server_dispatch(
                                                                 .await
                                                         }
                                                         STREAM_POLL => {
-                                                            // Prevent an untrusted relay from triggering send-chain
-                                                            // advancement without an authenticated sync TLV.
-                                                            let unauth_need_sync =
-                                                                serde_json::from_slice::<serde_json::Value>(
-                                                                    &inner_body,
-                                                                )
-                                                                .ok()
-                                                                .is_some_and(|v| {
-                                                                    v.get("need_sync")
-                                                                        .and_then(|b| b.as_bool())
-                                                                        == Some(true)
-                                                                        && v.get("sync").is_none()
-                                                                });
-                                                            if unauth_need_sync {
-                                                                br#"{"status":"error","reason":"Relayed need_sync requires authenticated sync TLV"}"#.to_vec()
-                                                            } else {
-                                                                poll_cb(inner_body, origin_peer_id)
-                                                                    .await
+                                                            if !origin_peer_id.is_empty() {
+                                                                ack_peer_id = Some(origin_peer_id.clone());
                                                             }
+                                                            relayed_poll_cb(inner_body, origin_peer_id)
+                                                                .await
                                                         }
                                                         STREAM_SMS => {
                                                             sms_cb(inner_body, origin_peer_id).await
@@ -602,7 +608,6 @@ pub async fn run_server_dispatch(
                                     body: vec![],
                                 },
                             };
-                            let poll_stream = stream_type == STREAM_POLL;
                             let sent = core_crypto::quic_app::QuicAppManager::send_frame(
                                 &mut send, &response,
                             )
@@ -615,8 +620,10 @@ pub async fn run_server_dispatch(
                                 )
                                 .await;
                             }
-                            if poll_stream && sent.is_ok() && !peer_id.is_empty() {
-                                let _ = core_crypto::ratchet_consume_rekey_ack(peer_id);
+                            if sent.is_ok()
+                                && let Some(ack_peer) = ack_peer_id
+                            {
+                                let _ = core_crypto::ratchet_consume_rekey_ack(ack_peer);
                             }
                         })
                         };

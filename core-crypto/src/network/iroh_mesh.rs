@@ -172,9 +172,10 @@ pub fn validate_relay_url(raw: &str) -> Result<String, KyberError> {
         || lower.ends_with(".internal")
         || lower == "onion"
         || lower.ends_with(".onion")
+        || tor_proxy::is_noncanonical_ipv4(&lower)
     {
         return Err(KyberError::NetworkError(
-            "Custom relay host cannot be local".into(),
+            "Custom relay host cannot be local or non-canonical".into(),
         ));
     }
     if let Ok(ip) = host_unbracketed.parse::<std::net::IpAddr>()
@@ -881,6 +882,8 @@ mod tests {
         assert!(validate_relay_url("https://localhost.:443").is_err());
         assert!(validate_relay_url("https://metadata.internal:443").is_err());
         assert!(validate_relay_url("https://metadata.internal.:443").is_err());
+        assert!(validate_relay_url("https://127.1:443").is_err());
+        assert!(validate_relay_url("https://0177.0.0.1:443").is_err());
         assert!(validate_relay_url("https://[::ffff:127.0.0.1]:443").is_err());
         assert!(validate_relay_url("https://[64:ff9b::127.0.0.1]:443").is_err());
         assert!(validate_relay_url("https://169.254.169.254:443").is_err());

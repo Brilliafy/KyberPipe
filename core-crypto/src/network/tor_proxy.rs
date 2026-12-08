@@ -214,31 +214,47 @@ pub fn is_disallowed_ip(ip: IpAddr) -> bool {
                 );
                 return is_disallowed_ip(IpAddr::V4(v4));
             }
+            // Teredo (2001:0000::/32), Documentation (2001:0db8::/32), Benchmarking (2001:0002::/48), Discard (0100::/64)
+            if (v6.segments()[0] == 0x2001
+                && (v6.segments()[1] == 0x0000
+                    || v6.segments()[1] == 0x0DB8
+                    || v6.segments()[1] == 0x0002))
+                || (v6.segments()[0] == 0x0100 && v6.segments()[1] == 0)
+            {
+                return true;
+            }
             false
         }
     }
 }
 
-fn is_noncanonical_ipv4(host: &str) -> bool {
-    // Reject single-integer decimal/hex/octal IPv4 literals (e.g. 2130706433, 0x7f000001)
-    // and dotted quads with leading-zero octal or hex octets (e.g. 0177.0.0.1).
-    if host.starts_with("0x") || host.starts_with("0X") {
-        return true;
+/// Reject single-integer, 2/3-part shorthand, octal, and hex IPv4 literals
+/// (e.g. `2130706433`, `127.1`, `127.0.1`, `0177.0.0.1`, `0x7f000001`).
+pub(crate) fn is_noncanonical_ipv4(host: &str) -> bool {
+    let trimmed = host.trim_end_matches('.');
+    if trimmed.is_empty() || trimmed.contains(':') {
+        return false;
     }
-    if !host.contains('.') && !host.contains(':') && host.chars().all(|c| c.is_ascii_digit()) {
-        return true;
+    let parts: Vec<&str> = trimmed.split('.').collect();
+    if parts.is_empty() || parts.len() > 4 {
+        return false;
     }
-    let parts: Vec<&str> = host.split('.').collect();
-    if parts.len() == 4
-        && parts
-            .iter()
-            .all(|p| !p.is_empty() && (p.starts_with("0x") || p.starts_with("0X") || p.chars().all(|c| c.is_ascii_digit())))
-    {
-        return parts
-            .iter()
-            .any(|p| p.starts_with("0x") || p.starts_with("0X") || (p.len() > 1 && p.starts_with('0')));
+    let all_numeric_parts = parts.iter().all(|p| {
+        !p.is_empty()
+            && (p.starts_with("0x")
+                || p.starts_with("0X")
+                || p.chars().all(|c| c.is_ascii_digit()))
+    });
+    if !all_numeric_parts {
+        return false;
     }
-    false
+    // Any 1/2/3-part numeric host is shorthand IPv4; 4-part is non-canonical if any octet has hex or leading zero.
+    parts.len() < 4
+        || parts.iter().any(|p| {
+            p.starts_with("0x")
+                || p.starts_with("0X")
+                || (p.len() > 1 && p.starts_with('0'))
+        })
 }
 
 fn is_disallowed_exit_host(host: &str) -> bool {
@@ -344,9 +360,17 @@ impl ArtiTorProxy {
                                 };
                                 let tor = client_arc.clone();
                                 let auth = expected_auth.clone();
+                                let mut tunnel_shutdown = shutdown_rx.clone();
                                 tokio::spawn(async move {
                                     let _permit = permit;
-                                    if let Err(e) = handle_connect_tunnel(stream, tor, &auth).await {
+                                    if let Err(e) = handle_connect_tunnel(
+                                        stream,
+                                        tor,
+                                        &auth,
+                                        &mut tunnel_shutdown,
+                                    )
+                                    .await
+                                    {
                                         warn!("[Tor Shield] CONNECT tunnel failed: {e}");
                                     }
                                 });
@@ -406,6 +430,7 @@ async fn handle_connect_tunnel(
     mut stream: TcpStream,
     tor_client: Arc<TorClient<TokioRustlsRuntime>>,
     expected_auth_header: &str,
+    shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<(), KyberError> {
     let mut header_buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 512];
@@ -475,7 +500,14 @@ async fn handle_connect_tunnel(
             .map_err(|e| KyberError::NetworkError(format!("Proxy pipeline write error: {e}")))?;
     }
 
-    let _ = tokio::io::copy_bidirectional(&mut stream, &mut tor_stream).await;
+    tokio::select! {
+        changed = shutdown_rx.changed() => {
+            if changed.is_ok() && *shutdown_rx.borrow() {
+                info!("[Tor Shield] Closed active CONNECT tunnel on shutdown");
+            }
+        }
+        _ = tokio::io::copy_bidirectional(&mut stream, &mut tor_stream) => {}
+    }
     Ok(())
 }
 
@@ -543,6 +575,8 @@ mod tests {
         );
         assert!(parse_connect_target("CONNECT secret.onion:443 HTTP/1.1\r\n\r\n").is_err());
         assert!(parse_connect_target("CONNECT 2130706433:443 HTTP/1.1\r\n\r\n").is_err());
+        assert!(parse_connect_target("CONNECT 127.1:443 HTTP/1.1\r\n\r\n").is_err());
+        assert!(parse_connect_target("CONNECT 127.0.1:443 HTTP/1.1\r\n\r\n").is_err());
         assert!(parse_connect_target("CONNECT 0177.0.0.1:443 HTTP/1.1\r\n\r\n").is_err());
         assert!(parse_connect_target("CONNECT 0x7f000001:443 HTTP/1.1\r\n\r\n").is_err());
         assert!(parse_connect_target("CONNECT localhost.:443 HTTP/1.1\r\n\r\n").is_err());

@@ -1,5 +1,5 @@
 use crate::state::AppState;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -21,7 +21,7 @@ pub fn start_ipc_server(state: Arc<AppState>) {
     let uid = unsafe { libc::getuid() };
     if let Some(parent) = socket_path.parent()
         && let Ok(meta) = std::fs::symlink_metadata(parent)
-        && (meta.uid() != uid || (meta.mode() & 0o077) != 0)
+        && (meta.file_type().is_symlink() || meta.uid() != uid || (meta.mode() & 0o077) != 0)
     {
         eprintln!(
             "[IPC] Refusing to bind socket in shared/unsafe directory {:?}",
@@ -29,7 +29,14 @@ pub fn start_ipc_server(state: Arc<AppState>) {
         );
         return;
     }
-    if socket_path.exists() {
+    if let Ok(sock_meta) = std::fs::symlink_metadata(&socket_path) {
+        if sock_meta.file_type().is_symlink() || !sock_meta.file_type().is_socket() {
+            eprintln!(
+                "[IPC] Refusing to unlink non-socket or symlink path {:?}",
+                socket_path
+            );
+            return;
+        }
         let _ = std::fs::remove_file(&socket_path);
     }
 
@@ -173,7 +180,7 @@ async fn handle_ipc_client(
                     "direct_p2p_enabled": direct_p2p,
                     "tor_shield_active": tor_shield && core_crypto::network::active_tor_proxy_url().is_some(),
                     "personal_relay_enabled": personal_relay,
-                    "pqc_algorithm": "Hybrid X25519 + ML-KEM-768 (Noise XXhfs/IKhfs + RFC 10024 TLS 1.3)",
+                    "pqc_algorithm": "Hybrid X25519 + ML-KEM-768 (Double Ratchet + RFC 10024 TLS 1.3)",
                     "ratchet_active": !state.get_pairing_initiator_pk().is_empty()
                 })
             }
