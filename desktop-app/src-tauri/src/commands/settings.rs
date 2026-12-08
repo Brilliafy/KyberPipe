@@ -22,8 +22,35 @@ pub async fn save_settings(
     personal_relay_enabled: Option<bool>,
     custom_relay_url: Option<String>,
     inbound_clipboard_enabled: Option<bool>,
+    token: Option<String>,
     state: State<'_, std::sync::Arc<AppState>>,
 ) -> Result<(), String> {
+    let validated_custom_relay = match custom_relay_url {
+        Some(ref v) => {
+            Some(core_crypto::network::validate_relay_url(v).map_err(|e| e.to_string())?)
+        }
+        None => None,
+    };
+    let network_policy_changed = {
+        let s = state.settings.lock();
+        if let Some(v) = tor_shield_enabled
+            && s.tor_shield_enabled != v
+        {
+            return Err(
+                "Changing Tor Metadata Shield requires set_tor_shield_enabled with a confirmation token"
+                    .into(),
+            );
+        }
+        direct_p2p_enabled.is_some_and(|v| v != s.direct_p2p_enabled)
+            || personal_relay_enabled.is_some_and(|v| v != s.personal_relay_enabled)
+            || validated_custom_relay
+                .as_ref()
+                .is_some_and(|v| v != &s.custom_relay_url)
+            || inbound_clipboard_enabled.is_some_and(|v| v != s.inbound_clipboard_enabled)
+    };
+    if network_policy_changed {
+        crate::commands::gate_tier2("save_network_settings", token.as_deref().unwrap_or(""))?;
+    }
     state.add_log("[Settings] Updating preferences".to_string());
     let mut mesh_dirty = false;
     let mesh_cfg = {
@@ -57,14 +84,6 @@ pub async fn save_settings(
                 }
             ));
         }
-        if let Some(v) = tor_shield_enabled
-            && s.tor_shield_enabled != v
-        {
-            return Err(
-                "Changing Tor Metadata Shield requires set_tor_shield_enabled with a confirmation token"
-                    .into(),
-            );
-        }
         if let Some(v) = personal_relay_enabled {
             if s.personal_relay_enabled != v {
                 mesh_dirty = true;
@@ -79,9 +98,7 @@ pub async fn save_settings(
                 }
             ));
         }
-        if let Some(v) = custom_relay_url {
-            let trimmed =
-                core_crypto::network::validate_relay_url(&v).map_err(|e| e.to_string())?;
+        if let Some(trimmed) = validated_custom_relay {
             if s.custom_relay_url != trimmed {
                 mesh_dirty = true;
             }
@@ -408,9 +425,12 @@ pub async fn send_file_to_phone(
         "[File Transfer] Queued '{file_name}' ({file_size} bytes) for Android companion"
     ));
 
+    let safe_notif_name = crate::portal::sanitize_notification_text(&file_name);
     let _ = notify_rust::Notification::new()
         .summary("KyberPipe File Transfer")
-        .body(&format!("Sending {file_name} ({file_size} bytes) to phone"))
+        .body(&format!(
+            "Sending {safe_notif_name} ({file_size} bytes) to phone"
+        ))
         .appname("KyberPipe")
         .icon("document-send")
         .timeout(notify_rust::Timeout::Milliseconds(4000))

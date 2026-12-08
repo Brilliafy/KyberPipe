@@ -74,7 +74,9 @@ pub fn start_ipc_server(state: Arc<AppState>) {
                         }
                     }
                     let Ok(permit) = conn_semaphore.clone().try_acquire_owned() else {
-                        tracing::warn!("[IPC] Rejected connection: concurrent client limit reached");
+                        tracing::warn!(
+                            "[IPC] Rejected connection: concurrent client limit reached"
+                        );
                         continue;
                     };
                     let state = state.clone();

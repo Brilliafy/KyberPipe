@@ -179,14 +179,40 @@ class NotificationHook : NotificationListenerService() {
         private var mediaDebounceJob: Job? = null
 
         /// Coalesce rapid media-notification updates into an 80ms window and
-        /// transmit over iroh mesh stream 0x03 (STREAM_MEDIA).
-        fun quicSendMedia(scope: CoroutineScope, targetEndpointId: String, payload: String) {
+        /// transmit over iroh mesh stream 0x03 (STREAM_MEDIA). Encrypts inside
+        /// the debounced coroutine after the delay so cancelled updates never
+        /// advance the ratchet send chain or drop rekey carriers.
+        fun quicSendMedia(
+            context: android.content.Context,
+            scope: CoroutineScope,
+            targetEndpointId: String,
+            peer: String,
+            jsonStr: String,
+        ) {
             mediaDebounceJob?.cancel()
             mediaDebounceJob = scope.launch {
                 delay(80L)
                 if (!isActive) return@launch
                 try {
-                    val result = uniffi.core_crypto.quicSendAndRecvTo(targetEndpointId, 0x03.toUByte(), payload)
+                    val result = org.kyberpipe.client.service.KyberPipePollEngine.withPeerRoundTrip {
+                        val tlv = uniffi.core_crypto.ratchetEncryptMessageBinary(
+                            peer,
+                            jsonStr.toByteArray(Charsets.UTF_8),
+                        )
+                        val payload = org.json.JSONObject().put(
+                            "encrypted_ratchet",
+                            org.json.JSONObject().put(
+                                "tlv_b64",
+                                android.util.Base64.encodeToString(tlv, android.util.Base64.NO_WRAP),
+                            ),
+                        ).toString()
+                        org.kyberpipe.client.PairingManager.sendOrRelayToPeer(
+                            context = context,
+                            targetEndpointId = targetEndpointId,
+                            streamType = 0x03.toUByte(),
+                            bodyJson = payload,
+                        )
+                    }
                     Log.d("KyberpipeMedia", "Mesh media sync response: $result")
                 } catch (e: Exception) {
                     Log.e("KyberpipeMedia", "Mesh media sync failed: ${e.message}")
@@ -420,20 +446,8 @@ class NotificationHook : NotificationListenerService() {
                 val targetEndpointId = settings.pairedEndpointId
                 val peer = settings.peerRatchetIdentity
                 if (targetEndpointId.isNotEmpty() && peer.isNotEmpty()) {
-                    // Audit finding F7: the legacy session-key wire path is gone —
-                    // encrypt with the ratchet (binary TLV). On failure, abort
-                    // transmission — never fall back to plaintext.
-                    val tlv = try {
-                        uniffi.core_crypto.ratchetEncryptMessageBinary(peer, jsonStr.toByteArray())
-                    } catch (e: Exception) {
-                        Log.e("KyberpipeMedia", "Ratchet encrypt failed — aborting transmission: ${e.message}")
-                        return@launch
-                    }
-                    val payload = org.json.JSONObject().put("encrypted_ratchet", org.json.JSONObject()
-                        .put("tlv_b64", android.util.Base64.encodeToString(tlv, android.util.Base64.NO_WRAP))
-                    ).toString()
                     Log.d("KyberpipeMedia", "Forwarding media payload for $pkg")
-                    quicSendMedia(serviceScope, targetEndpointId, payload)
+                    quicSendMedia(applicationContext, serviceScope, targetEndpointId, peer, jsonStr)
                 }
             }
         }

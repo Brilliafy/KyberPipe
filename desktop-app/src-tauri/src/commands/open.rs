@@ -61,10 +61,14 @@ pub fn open_external_url(url: String, token: String) -> Result<(), String> {
     }
     static XDG_OPEN: std::sync::LazyLock<Option<std::path::PathBuf>> =
         std::sync::LazyLock::new(|| {
-            ["/usr/bin/xdg-open", "/bin/xdg-open", "/usr/local/bin/xdg-open"]
-                .iter()
-                .map(std::path::PathBuf::from)
-                .find(|p| p.exists())
+            [
+                "/usr/bin/xdg-open",
+                "/bin/xdg-open",
+                "/usr/local/bin/xdg-open",
+            ]
+            .iter()
+            .map(std::path::PathBuf::from)
+            .find(|p| p.exists())
         });
     let bin = XDG_OPEN
         .as_deref()

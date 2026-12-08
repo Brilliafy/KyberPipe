@@ -75,37 +75,29 @@ class ClipboardState(
                             val targetEndpointId = settings.pairedEndpointId
                             val peer = settings.peerRatchetIdentity
                             if (targetEndpointId.isNotEmpty() && peer.isNotEmpty()) {
-                                // Audit finding F7: encrypt with the ratchet
-                                // (binary TLV) — no raw key bytes.
-                                val tlv = try {
-                                    uniffi.core_crypto.ratchetEncryptMessageBinary(peer, text.toByteArray())
-                                } catch (e: Exception) {
-                                    addLog("[Clipboard] Ratchet encrypt failed: ${e.message}")
-                                    null
-                                }
-                                if (tlv != null) {
-                                    val jsonBody = JSONObject().put("encrypted_ratchet", JSONObject()
-                                        .put("tlv_b64", android.util.Base64.encodeToString(tlv, android.util.Base64.NO_WRAP))
-                                    ).toString()
-                                    // Coalesce rapid OS clipboard updates into a 75ms window
-                                    // to minimize mobile baseband radio wakeups.
-                                    clipboardSyncJob?.cancel()
-                                    clipboardSyncJob = CoroutineScope(Dispatchers.IO).launch {
-                                        delay(75L)
-                                        if (!isActive) return@launch
-                                        try {
-                                            org.kyberpipe.client.service.KyberPipePollEngine.withPeerRoundTrip {
-                                                org.kyberpipe.client.PairingManager.sendOrRelayToPeer(
-                                                    context = context,
-                                                    targetEndpointId = targetEndpointId,
-                                                    streamType = 0x02.toUByte(),
-                                                    bodyJson = jsonBody,
-                                                )
-                                            }
-                                            org.kyberpipe.client.service.KyberPipePollEngine.recordActivity()
-                                        } catch (e: Exception) {
-                                            addLog("[Clipboard] Mesh sync failed: ${e.message}")
+                                // Coalesce rapid OS clipboard updates into a 75ms window
+                                // BEFORE calling ratchetEncryptMessageBinary so a cancelled
+                                // debounce job never drops an already-encrypted rekey carrier.
+                                clipboardSyncJob?.cancel()
+                                clipboardSyncJob = CoroutineScope(Dispatchers.IO).launch {
+                                    delay(75L)
+                                    if (!isActive) return@launch
+                                    try {
+                                        org.kyberpipe.client.service.KyberPipePollEngine.withPeerRoundTrip {
+                                            val tlv = uniffi.core_crypto.ratchetEncryptMessageBinary(peer, text.toByteArray())
+                                            val jsonBody = JSONObject().put("encrypted_ratchet", JSONObject()
+                                                .put("tlv_b64", android.util.Base64.encodeToString(tlv, android.util.Base64.NO_WRAP))
+                                            ).toString()
+                                            org.kyberpipe.client.PairingManager.sendOrRelayToPeer(
+                                                context = context,
+                                                targetEndpointId = targetEndpointId,
+                                                streamType = 0x02.toUByte(),
+                                                bodyJson = jsonBody,
+                                            )
                                         }
+                                        org.kyberpipe.client.service.KyberPipePollEngine.recordActivity()
+                                    } catch (e: Exception) {
+                                        addLog("[Clipboard] Mesh sync failed: ${e.message}")
                                     }
                                 }
                             }

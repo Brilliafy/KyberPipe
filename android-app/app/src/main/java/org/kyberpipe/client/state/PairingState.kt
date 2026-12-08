@@ -126,9 +126,9 @@ class PairingState(
         tempHostIp = json.optString("local_ip", "")
         tempEndpointId = json.optString("endpoint_id", "").trim()
         val serverCertHash = json.optString("server_cert_hash", "").trim()
-        if (serverCertHash.isNotEmpty() && !tempEndpointId.equals(serverCertHash, ignoreCase = true)) {
-            addLog("[Pairing] Aborted: endpoint_id does not match server_cert_hash pin")
-            Toast.makeText(context, "Invalid QR: certificate pin mismatch", Toast.LENGTH_LONG).show()
+        if (serverCertHash.isEmpty() || !tempEndpointId.equals(serverCertHash, ignoreCase = true)) {
+            addLog("[Pairing] Aborted: missing or mismatched server_cert_hash pin")
+            Toast.makeText(context, "Invalid QR: certificate pin missing or mismatch", Toast.LENGTH_LONG).show()
             return
         }
         val rawRelayUrl = json.optString("relay_url", "").trim()

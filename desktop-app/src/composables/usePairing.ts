@@ -152,8 +152,7 @@ export function usePairing(deps: PairingDeps) {
   const handleCompletePairing = async () => {
     try {
       const status = await invoke<any>("get_pairing_status");
-      if (status && status.pending && status.sas_code) {
-        sasCode.value = status.sas_code;
+      if (status && status.pending) {
         showSasVerification.value = true;
       }
       await checkConnectionState();
@@ -169,9 +168,13 @@ export function usePairing(deps: PairingDeps) {
       return;
     }
     try {
+      const token = await invoke<string>("request_privilege_token", {
+        action: "confirm_pairing_sas",
+      });
       await invoke("confirm_pairing_sas", {
         verifiedSas: code,
-        pairedName: "Android Companion"
+        pairedName: "Android Companion",
+        token,
       });
       localActive.value = true;
       localMethod.value = "manual_ip";
@@ -195,13 +198,6 @@ export function usePairing(deps: PairingDeps) {
     const meshStatus = await invoke<{ endpoint_id: string; relay_url: string; direct_addrs: string[] }>(
       "get_mesh_node_status"
     );
-    if (method === "mdns") {
-      try {
-        await invoke("start_ondemand_mdns_discovery");
-      } catch (e) {
-        console.warn("On-demand mDNS skipped:", e);
-      }
-    }
     await buildPairingQr({
       method: "iroh",
       endpoint_id: meshStatus.endpoint_id,
@@ -211,6 +207,15 @@ export function usePairing(deps: PairingDeps) {
       pqc_pub: keyPair.value?.mlkem_pk_hex || "",
       x25519_pub: keyPair.value?.x25519_pk_hex || "",
     });
+    // Start mDNS AFTER buildPairingQr so the beacon derives its rotating token
+    // from the newly issued QR pairing nonce rather than the previous nonce.
+    if (method === "mdns") {
+      try {
+        await invoke("start_ondemand_mdns_discovery");
+      } catch (e) {
+        console.warn("On-demand mDNS skipped:", e);
+      }
+    }
   };
 
   const handlePairExternally = async (_method: string) => {

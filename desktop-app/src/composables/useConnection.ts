@@ -107,6 +107,12 @@ export function useConnection() {
     }
   };
 
+  let lastNetworkSnapshot = {
+    directP2pEnabled: true,
+    personalRelayEnabled: false,
+    customRelayUrl: "",
+  };
+
   const loadSettings = async () => {
     try {
       const s = await invoke<any>("get_settings");
@@ -122,13 +128,29 @@ export function useConnection() {
       torShieldEnabled.value = s.tor_shield_enabled || false;
       personalRelayEnabled.value = s.personal_relay_enabled || false;
       customRelayUrl.value = s.custom_relay_url || "";
+      lastNetworkSnapshot = {
+        directP2pEnabled: directP2pEnabled.value,
+        personalRelayEnabled: personalRelayEnabled.value,
+        customRelayUrl: customRelayUrl.value.trim(),
+      };
     } catch (e) {
       console.error("Load settings error:", e);
     }
   };
 
   const saveSettings = async () => {
+    const trimmedRelay = customRelayUrl.value.trim();
+    const networkChanged =
+      directP2pEnabled.value !== lastNetworkSnapshot.directP2pEnabled ||
+      personalRelayEnabled.value !== lastNetworkSnapshot.personalRelayEnabled ||
+      trimmedRelay !== lastNetworkSnapshot.customRelayUrl;
     try {
+      let token: string | undefined;
+      if (networkChanged) {
+        token = await invoke<string>("request_privilege_token", {
+          action: "save_network_settings",
+        });
+      }
       await invoke("save_settings", {
         deviceName: deviceName.value,
         devicePicture: devicePicture.value,
@@ -139,9 +161,20 @@ export function useConnection() {
         torShieldEnabled: torShieldEnabled.value,
         personalRelayEnabled: personalRelayEnabled.value,
         customRelayUrl: customRelayUrl.value,
+        token,
       });
+      lastNetworkSnapshot = {
+        directP2pEnabled: directP2pEnabled.value,
+        personalRelayEnabled: personalRelayEnabled.value,
+        customRelayUrl: trimmedRelay,
+      };
     } catch (e) {
       console.error("Save settings error:", e);
+      if (networkChanged) {
+        directP2pEnabled.value = lastNetworkSnapshot.directP2pEnabled;
+        personalRelayEnabled.value = lastNetworkSnapshot.personalRelayEnabled;
+        customRelayUrl.value = lastNetworkSnapshot.customRelayUrl;
+      }
     }
   };
 

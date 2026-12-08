@@ -73,10 +73,10 @@ export function useClipboardHistory(deps?: { onSynced?: () => void }) {
   };
 
   const startClipboardSync = () => {
+    // Background OS clipboard reads are performed exclusively inside Rust's
+    // trusted poll handler (`read_real_clipboard_internal`) so the WebView
+    // never silently polls host clipboard contents on user gestures.
     stopClipboardSync();
-    for (const evt of GESTURE_EVENTS) {
-      document.addEventListener(evt, onGesture, { passive: true });
-    }
   };
 
   const stopClipboardSync = () => {

@@ -428,13 +428,12 @@ pub(crate) async fn handle_pairing(
                 "nonce"
             }
         ));
-        // Push the SAS to the webview so the UI can render the
-        // verification modal (audit finding #7 — the modal was
-        // previously dead code because nothing populated it).
+        // Notify the webview that a SAS confirmation is pending without
+        // exposing the expected SAS code to the renderer (the user types it
+        // out-of-band from the phone display).
         super::emit_app_event(
             "pairing::sas-ready",
             serde_json::json!({
-                "sas_code": s.get_sas_code(),
                 "pending": true,
             }),
         );

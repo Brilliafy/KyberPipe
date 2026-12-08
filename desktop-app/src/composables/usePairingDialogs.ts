@@ -17,7 +17,6 @@ interface PairingDialogDeps {
  */
 export function usePairingDialogs(deps: PairingDialogDeps) {
   const showSasVerification = ref(false);
-  const sasWords = ref<string[]>(["", "", "", ""]);
   const sasCode = ref("");
   // SAS code the user types from the phone's display (audit finding #7).
   const sasInput = ref("");
@@ -41,9 +40,7 @@ export function usePairingDialogs(deps: PairingDialogDeps) {
         }
         return;
       }
-      if (status.pending && status.sas_code) {
-        sasCode.value = status.sas_code;
-        sasWords.value = (status.sas_code.match(/.{1,2}/g) || []).slice(0, 4);
+      if (status.pending) {
         showSasVerification.value = true;
       }
     } catch (e) {

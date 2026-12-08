@@ -93,6 +93,7 @@ impl PairingService {
     pub fn get_pairing_generation(&self) -> u64 {
         lock_state(&self.inner).attempt_generation
     }
+    #[cfg(test)]
     pub fn get_sas_code(&self) -> String {
         lock_state(&self.inner).sas_code.clone()
     }

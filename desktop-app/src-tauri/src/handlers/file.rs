@@ -441,9 +441,10 @@ pub(crate) async fn handle_file(body: Vec<u8>, peer_id: String, state: Arc<AppSt
                 completed.file_name, final_path
             ));
 
+            let safe_notif_name = crate::portal::sanitize_notification_text(&completed.file_name);
             let _ = notify_rust::Notification::new()
                 .summary("KyberPipe File Received")
-                .body(&format!("Saved \"{}\" to Downloads", completed.file_name))
+                .body(&format!("Saved \"{safe_notif_name}\" to Downloads"))
                 .appname("KyberPipe")
                 .show();
 

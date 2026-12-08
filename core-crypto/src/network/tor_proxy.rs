@@ -241,9 +241,7 @@ pub(crate) fn is_noncanonical_ipv4(host: &str) -> bool {
     }
     let all_numeric_parts = parts.iter().all(|p| {
         !p.is_empty()
-            && (p.starts_with("0x")
-                || p.starts_with("0X")
-                || p.chars().all(|c| c.is_ascii_digit()))
+            && (p.starts_with("0x") || p.starts_with("0X") || p.chars().all(|c| c.is_ascii_digit()))
     });
     if !all_numeric_parts {
         return false;
@@ -251,9 +249,7 @@ pub(crate) fn is_noncanonical_ipv4(host: &str) -> bool {
     // Any 1/2/3-part numeric host is shorthand IPv4; 4-part is non-canonical if any octet has hex or leading zero.
     parts.len() < 4
         || parts.iter().any(|p| {
-            p.starts_with("0x")
-                || p.starts_with("0X")
-                || (p.len() > 1 && p.starts_with('0'))
+            p.starts_with("0x") || p.starts_with("0X") || (p.len() > 1 && p.starts_with('0'))
         })
 }
 
@@ -340,7 +336,9 @@ impl ArtiTorProxy {
         let client_arc = tor_client;
         let expected_auth = Arc::new(auth_header);
         let tunnel_sem = Arc::new(tokio::sync::Semaphore::new(MAX_TOR_PROXY_TUNNELS));
-        info!("[Tor Shield] Arti bootstrapped; authenticated loopback CONNECT proxy on {local_addr}");
+        info!(
+            "[Tor Shield] Arti bootstrapped; authenticated loopback CONNECT proxy on {local_addr}"
+        );
 
         tokio::spawn(async move {
             loop {
@@ -580,7 +578,9 @@ mod tests {
         assert!(parse_connect_target("CONNECT 0177.0.0.1:443 HTTP/1.1\r\n\r\n").is_err());
         assert!(parse_connect_target("CONNECT 0x7f000001:443 HTTP/1.1\r\n\r\n").is_err());
         assert!(parse_connect_target("CONNECT localhost.:443 HTTP/1.1\r\n\r\n").is_err());
-        assert!(parse_connect_target("CONNECT metadata.google.internal.:443 HTTP/1.1\r\n\r\n").is_err());
+        assert!(
+            parse_connect_target("CONNECT metadata.google.internal.:443 HTTP/1.1\r\n\r\n").is_err()
+        );
         assert!(parse_connect_target("CONNECT [64:ff9b::127.0.0.1]:443 HTTP/1.1\r\n\r\n").is_err());
         assert!(parse_connect_target("CONNECT [2002:7f00:1::]:443 HTTP/1.1\r\n\r\n").is_err());
         assert!(parse_connect_target("CONNECT relay.example.org:22 HTTP/1.1\r\n\r\n").is_err());
