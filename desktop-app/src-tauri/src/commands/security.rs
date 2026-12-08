@@ -64,6 +64,8 @@ const ALLOWED_TOKEN_ACTIONS: &[&str] = &[
     // effect on the phone (fires a foreign PendingIntent) — reclassified
     // Tier-1 → Tier-2, token-gated like every other remote-action command.
     "trigger_desktop_media_action",
+    "confirm_pairing_sas",
+    "save_network_settings",
 ];
 
 /// Every action string consumed by a token-gated command. Kept as a single
@@ -97,6 +99,8 @@ pub(crate) const CONSUMED_TOKEN_ACTIONS: &[&str] = &[
     "bind_pkcs11_yubikey_hardware_token",
     // AUDIT P4-1(c)/P5-2: mirror of the allowlist entry above.
     "trigger_desktop_media_action",
+    "confirm_pairing_sas",
+    "save_network_settings",
 ];
 
 /// TEST-ONLY hermetic override: auto-confirm the native gesture dialog so
@@ -169,13 +173,6 @@ pub async fn request_privilege_token(action: String) -> Result<String, String> {
 /// GTK dialog is driven off the command thread (rfd spawns a dedicated thread;
 /// a blocking GTK dialog would need the main thread).
 async fn native_gesture_confirmed(action: &str) -> bool {
-    // Background pointer/key clipboard history polling must not pop up a modal
-    // dialog on every UI interaction, while pairing-secret disclosure and
-    // clipboard writes remain gated by native OS confirmation.
-    if action == "read_real_clipboard" {
-        return true;
-    }
-
     matches!(
         rfd::AsyncMessageDialog::new()
             .set_title("KyberPipe: confirm privileged action")

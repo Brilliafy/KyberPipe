@@ -48,7 +48,10 @@ async fn query_daemon(req: serde_json::Value) -> Result<serde_json::Value, Strin
             || parent_meta.uid() != uid
             || (parent_meta.mode() & 0o077) != 0
         {
-            return Err("Refusing to connect: runtime directory has unsafe ownership or permissions.".to_string());
+            return Err(
+                "Refusing to connect: runtime directory has unsafe ownership or permissions."
+                    .to_string(),
+            );
         }
     }
 
@@ -59,7 +62,9 @@ async fn query_daemon(req: serde_json::Value) -> Result<serde_json::Value, Strin
         || sock_meta.uid() != uid
         || (sock_meta.mode() & 0o077) != 0
     {
-        return Err("Refusing to connect: kyberpipe.sock has unsafe ownership or permissions.".to_string());
+        return Err(
+            "Refusing to connect: kyberpipe.sock has unsafe ownership or permissions.".to_string(),
+        );
     }
 
     let stream = tokio::net::UnixStream::connect(&socket_path)

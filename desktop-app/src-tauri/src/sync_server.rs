@@ -18,21 +18,72 @@ use core_crypto::quic_app::{
     STREAM_PAIRING, STREAM_POLL, STREAM_RELAY_DELIVER, STREAM_RELAY_FORWARD, STREAM_SMS,
     STREAM_UNPAIR,
 };
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tracing::info;
 
 const MAX_CONCURRENT_CONNECTIONS: usize = 16;
-const MAX_UNAUTHORIZED_CONNECTIONS: usize = 4;
+const MAX_UNAUTHORIZED_CONNECTIONS: usize = 8;
+const MAX_UNAUTHORIZED_PER_PEER: usize = 1;
 const MAX_STREAMS_PER_CONNECTION: usize = 16;
 const MAX_GLOBAL_STREAMS: usize = 256;
 const MAX_CANDIDATE_ADDRESSES: usize = 4;
 const PAIRING_MAX_BODY_BYTES: usize = 16 * 1024;
 const STREAM_HEADER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const UNAUTH_STREAM_HEADER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 const STREAM_BODY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const UNAUTH_STREAM_BODY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
 const UNAUTHORIZED_STREAM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
-const UNPAIRED_STREAM_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const UNPAIRED_STREAM_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 const HANDSHAKE_ACCEPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+struct UnauthorizedPeerTracker {
+    counts: Mutex<HashMap<String, usize>>,
+}
+
+impl UnauthorizedPeerTracker {
+    fn new() -> Self {
+        Self {
+            counts: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn try_acquire(self: &Arc<Self>, peer_id: &str) -> Option<UnauthorizedPeerGuard> {
+        let mut guard = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        let count = guard.entry(peer_id.to_string()).or_insert(0);
+        if *count >= MAX_UNAUTHORIZED_PER_PEER {
+            return None;
+        }
+        *count += 1;
+        Some(UnauthorizedPeerGuard {
+            tracker: Arc::clone(self),
+            peer_id: peer_id.to_string(),
+        })
+    }
+}
+
+struct UnauthorizedPeerGuard {
+    tracker: Arc<UnauthorizedPeerTracker>,
+    peer_id: String,
+}
+
+impl Drop for UnauthorizedPeerGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .tracker
+            .counts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = guard.get_mut(&self.peer_id) {
+            if *c <= 1 {
+                guard.remove(&self.peer_id);
+            } else {
+                *c -= 1;
+            }
+        }
+    }
+}
 
 fn authorize_stream(
     state: &AppState,
@@ -182,6 +233,7 @@ pub async fn run_server_dispatch(
     let connection_semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
     let unauthorized_semaphore =
         Arc::new(tokio::sync::Semaphore::new(MAX_UNAUTHORIZED_CONNECTIONS));
+    let unauthorized_peer_tracker = Arc::new(UnauthorizedPeerTracker::new());
     let global_stream_semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_GLOBAL_STREAMS));
 
     let mut seeded_node: Option<Arc<IrohMeshNode>> = Some(node);
@@ -219,6 +271,7 @@ pub async fn run_server_dispatch(
                 let file_cb = file_cb.clone();
                 let conn_sem = connection_semaphore.clone();
                 let unauth_sem = unauthorized_semaphore.clone();
+                let unauth_tracker = unauthorized_peer_tracker.clone();
                 let global_stream = global_stream_semaphore.clone();
                 tokio::spawn(async move {
                     let conn_res = tokio::time::timeout(HANDSHAKE_ACCEPT_TIMEOUT, connecting).await;
@@ -244,27 +297,48 @@ pub async fn run_server_dispatch(
                     // get bounded stream/idle budgets until they complete SAS
                     // confirmation (and upgrade to authorized), while paired-but-
                     // unauthorized peers get at most 1 short-lived stream.
-                    let (_conn_guard, max_streams, first_stream_timeout) = if is_authorized {
-                        let Ok(p) = conn_sem.try_acquire_owned() else {
-                            info!("[iroh Mesh] Refusing connection: authorized budget exhausted");
-                            connection.close(0u32.into(), b"busy");
-                            return;
-                        };
-                        (p, usize::MAX, None)
-                    } else {
-                        let Ok(p) = unauth_sem.try_acquire_owned() else {
-                            info!(
-                                "[iroh Auth] Dropping unauthenticated peer {peer_endpoint_id}: unauth budget exhausted"
-                            );
-                            connection.close(0u32.into(), b"unauthorized");
-                            return;
-                        };
-                        if !is_paired {
-                            (p, 2usize, Some(UNPAIRED_STREAM_IDLE_TIMEOUT))
+                    let (_conn_guard, _unauth_peer_guard, max_streams, first_stream_timeout) =
+                        if is_authorized {
+                            let Ok(p) = conn_sem.try_acquire_owned() else {
+                                info!(
+                                    "[iroh Mesh] Refusing connection: authorized budget exhausted"
+                                );
+                                connection.close(0u32.into(), b"busy");
+                                return;
+                            };
+                            (p, None, usize::MAX, None)
                         } else {
-                            (p, 1usize, Some(UNAUTHORIZED_STREAM_TIMEOUT))
-                        }
-                    };
+                            let Some(peer_guard) = unauth_tracker.try_acquire(&peer_endpoint_id)
+                            else {
+                                info!(
+                                    "[iroh Auth] Dropping unauthenticated peer {peer_endpoint_id}: per-peer unauth limit reached"
+                                );
+                                connection.close(0u32.into(), b"rate_limited");
+                                return;
+                            };
+                            let Ok(p) = unauth_sem.try_acquire_owned() else {
+                                info!(
+                                    "[iroh Auth] Dropping unauthenticated peer {peer_endpoint_id}: unauth budget exhausted"
+                                );
+                                connection.close(0u32.into(), b"unauthorized");
+                                return;
+                            };
+                            if !is_paired {
+                                (
+                                    p,
+                                    Some(peer_guard),
+                                    2usize,
+                                    Some(UNPAIRED_STREAM_IDLE_TIMEOUT),
+                                )
+                            } else {
+                                (
+                                    p,
+                                    Some(peer_guard),
+                                    1usize,
+                                    Some(UNAUTHORIZED_STREAM_TIMEOUT),
+                                )
+                            }
+                        };
 
                     info!("[iroh Mesh] Accepted connection from EndpointId {peer_endpoint_id}");
                     let per_conn_streams =
@@ -316,59 +390,68 @@ pub async fn run_server_dispatch(
                             let global_stream = global_stream.clone();
 
                             tokio::spawn(async move {
-                            let _local_guard = match per_conn.try_acquire_owned() {
-                                Ok(g) => g,
-                                Err(_) => return,
-                            };
-                            let _global_guard = match global_stream.try_acquire_owned() {
-                                Ok(g) => g,
-                                Err(_) => return,
-                            };
-                            let (stream_type, body_len) = match tokio::time::timeout(
-                                STREAM_HEADER_TIMEOUT,
-                                core_crypto::quic_app::QuicAppManager::recv_frame_header(&mut recv),
-                            )
-                            .await
-                            {
-                                Ok(Ok(h)) => h,
-                                _ => return,
-                            };
-                            if let Err(reason) = authorize_stream(
-                                &state,
-                                &peer_endpoint_id,
-                                &peer_endpoint_id,
-                                stream_type,
-                            ) {
-                                info!(
-                                    "[iroh Auth] Rejected stream 0x{:02x} from {}: {}",
-                                    stream_type, peer_endpoint_id, reason
-                                );
-                                let err_body = serde_json::json!({
-                                    "status": "error",
-                                    "reason": reason,
-                                })
-                                .to_string()
-                                .into_bytes();
-                                let _ = core_crypto::quic_app::QuicAppManager::send_frame(
-                                    &mut send,
-                                    &QuicFrame {
-                                        stream_type,
-                                        body: err_body,
-                                    },
+                                let _local_guard = match per_conn.try_acquire_owned() {
+                                    Ok(g) => g,
+                                    Err(_) => return,
+                                };
+                                let _global_guard = match global_stream.try_acquire_owned() {
+                                    Ok(g) => g,
+                                    Err(_) => return,
+                                };
+                                let header_timeout = if is_authorized {
+                                    STREAM_HEADER_TIMEOUT
+                                } else {
+                                    UNAUTH_STREAM_HEADER_TIMEOUT
+                                };
+                                let (stream_type, body_len) = match tokio::time::timeout(
+                                    header_timeout,
+                                    core_crypto::quic_app::QuicAppManager::recv_frame_header(
+                                        &mut recv,
+                                    ),
                                 )
-                                .await;
-                                let _ = send.finish();
-                                if !is_authorized {
-                                    let _ = tokio::time::timeout(
-                                        std::time::Duration::from_millis(500),
-                                        send.stopped(),
+                                .await
+                                {
+                                    Ok(Ok(h)) => h,
+                                    _ => return,
+                                };
+                                if let Err(reason) = authorize_stream(
+                                    &state,
+                                    &peer_endpoint_id,
+                                    &peer_endpoint_id,
+                                    stream_type,
+                                ) {
+                                    info!(
+                                        "[iroh Auth] Rejected stream 0x{:02x} from {}: {}",
+                                        stream_type, peer_endpoint_id, reason
+                                    );
+                                    let err_body = serde_json::json!({
+                                        "status": "error",
+                                        "reason": reason,
+                                    })
+                                    .to_string()
+                                    .into_bytes();
+                                    let _ = core_crypto::quic_app::QuicAppManager::send_frame(
+                                        &mut send,
+                                        &QuicFrame {
+                                            stream_type,
+                                            body: err_body,
+                                        },
                                     )
                                     .await;
+                                    let _ = send.finish();
+                                    if !is_authorized {
+                                        let _ = tokio::time::timeout(
+                                            std::time::Duration::from_millis(500),
+                                            send.stopped(),
+                                        )
+                                        .await;
+                                    }
+                                    return;
                                 }
-                                return;
-                            }
-                            if stream_type == STREAM_PAIRING && body_len > PAIRING_MAX_BODY_BYTES {
-                                let _ = core_crypto::quic_app::QuicAppManager::send_frame(
+                                if stream_type == STREAM_PAIRING
+                                    && body_len > PAIRING_MAX_BODY_BYTES
+                                {
+                                    let _ = core_crypto::quic_app::QuicAppManager::send_frame(
                                     &mut send,
                                     &QuicFrame {
                                         stream_type,
@@ -376,68 +459,78 @@ pub async fn run_server_dispatch(
                                     },
                                 )
                                 .await;
-                                let _ = send.finish();
-                                return;
-                            }
-                            let body = match tokio::time::timeout(
-                                STREAM_BODY_TIMEOUT,
-                                core_crypto::quic_app::QuicAppManager::recv_frame_body(
-                                    &mut recv, body_len,
-                                ),
-                            )
-                            .await
-                            {
-                                Ok(Ok(b)) => b,
-                                _ => return,
-                            };
-                            let peer_id = state.resolve_peer_for_cert_hash(&peer_endpoint_id);
-                            let mut ack_peer_id: Option<String> = if stream_type == STREAM_POLL && !peer_id.is_empty() {
-                                Some(peer_id.clone())
-                            } else {
-                                None
-                            };
-                            let response = match stream_type {
-                                STREAM_PAIRING => QuicFrame {
-                                    stream_type: STREAM_PAIRING,
-                                    body: pairing_cb(body, None, peer_endpoint_id.clone()).await,
-                                },
-                                STREAM_CLIPBOARD => QuicFrame {
-                                    stream_type: STREAM_CLIPBOARD,
-                                    body: clipboard_cb(body, peer_id.clone()).await,
-                                },
-                                STREAM_MEDIA => QuicFrame {
-                                    stream_type: STREAM_MEDIA,
-                                    body: media_cb(body, peer_id.clone()).await,
-                                },
-                                STREAM_POLL => QuicFrame {
-                                    stream_type: STREAM_POLL,
-                                    body: poll_cb(body, peer_id.clone()).await,
-                                },
-                                STREAM_UNPAIR => {
-                                    unpair_cb(peer_endpoint_id.clone(), peer_endpoint_id.clone())
-                                        .await;
-                                    QuicFrame {
-                                        stream_type: STREAM_UNPAIR,
-                                        body: vec![],
-                                    }
+                                    let _ = send.finish();
+                                    return;
                                 }
-                                STREAM_SMS => QuicFrame {
-                                    stream_type: STREAM_SMS,
-                                    body: sms_cb(body, peer_id.clone()).await,
-                                },
-                                STREAM_FILE => QuicFrame {
-                                    stream_type: STREAM_FILE,
-                                    body: file_cb(body, peer_id.clone()).await,
-                                },
-                                STREAM_CANDIDATES => {
-                                    let allow_candidates = {
-                                        let s = state.settings.lock();
-                                        s.direct_p2p_enabled && !s.tor_shield_enabled
-                                    };
-                                    let resp_body = if !allow_candidates {
-                                        br#"{"status":"error","reason":"Direct P2P candidates disabled by privacy settings"}"#.to_vec()
+                                let body_timeout = if is_authorized {
+                                    STREAM_BODY_TIMEOUT
+                                } else {
+                                    UNAUTH_STREAM_BODY_TIMEOUT
+                                };
+                                let body = match tokio::time::timeout(
+                                    body_timeout,
+                                    core_crypto::quic_app::QuicAppManager::recv_frame_body(
+                                        &mut recv, body_len,
+                                    ),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(b)) => b,
+                                    _ => return,
+                                };
+                                let peer_id = state.resolve_peer_for_cert_hash(&peer_endpoint_id);
+                                let mut ack_peer_id: Option<String> =
+                                    if stream_type == STREAM_POLL && !peer_id.is_empty() {
+                                        Some(peer_id.clone())
                                     } else {
-                                        match serde_json::from_slice::<CandidateExchangePayload>(
+                                        None
+                                    };
+                                let response = match stream_type {
+                                    STREAM_PAIRING => QuicFrame {
+                                        stream_type: STREAM_PAIRING,
+                                        body: pairing_cb(body, None, peer_endpoint_id.clone())
+                                            .await,
+                                    },
+                                    STREAM_CLIPBOARD => QuicFrame {
+                                        stream_type: STREAM_CLIPBOARD,
+                                        body: clipboard_cb(body, peer_id.clone()).await,
+                                    },
+                                    STREAM_MEDIA => QuicFrame {
+                                        stream_type: STREAM_MEDIA,
+                                        body: media_cb(body, peer_id.clone()).await,
+                                    },
+                                    STREAM_POLL => QuicFrame {
+                                        stream_type: STREAM_POLL,
+                                        body: poll_cb(body, peer_id.clone()).await,
+                                    },
+                                    STREAM_UNPAIR => {
+                                        unpair_cb(
+                                            peer_endpoint_id.clone(),
+                                            peer_endpoint_id.clone(),
+                                        )
+                                        .await;
+                                        QuicFrame {
+                                            stream_type: STREAM_UNPAIR,
+                                            body: vec![],
+                                        }
+                                    }
+                                    STREAM_SMS => QuicFrame {
+                                        stream_type: STREAM_SMS,
+                                        body: sms_cb(body, peer_id.clone()).await,
+                                    },
+                                    STREAM_FILE => QuicFrame {
+                                        stream_type: STREAM_FILE,
+                                        body: file_cb(body, peer_id.clone()).await,
+                                    },
+                                    STREAM_CANDIDATES => {
+                                        let allow_candidates = {
+                                            let s = state.settings.lock();
+                                            s.direct_p2p_enabled && !s.tor_shield_enabled
+                                        };
+                                        let resp_body = if !allow_candidates {
+                                            br#"{"status":"error","reason":"Direct P2P candidates disabled by privacy settings"}"#.to_vec()
+                                        } else {
+                                            match serde_json::from_slice::<CandidateExchangePayload>(
                                             &body,
                                         ) {
                                             Ok(cand)
@@ -469,14 +562,14 @@ pub async fn run_server_dispatch(
                                             }
                                             Err(_) => br#"{"status":"error","reason":"Invalid candidate payload"}"#.to_vec(),
                                         }
-                                    };
-                                    QuicFrame {
-                                        stream_type: STREAM_CANDIDATES,
-                                        body: resp_body,
+                                        };
+                                        QuicFrame {
+                                            stream_type: STREAM_CANDIDATES,
+                                            body: resp_body,
+                                        }
                                     }
-                                }
-                                STREAM_RELAY_FORWARD => {
-                                    let resp_body = match serde_json::from_slice::<
+                                    STREAM_RELAY_FORWARD => {
+                                        let resp_body = match serde_json::from_slice::<
                                         RelayForwardEnvelope,
                                     >(&body)
                                     {
@@ -521,13 +614,13 @@ pub async fn run_server_dispatch(
                                         Ok(_) => br#"{"status":"error","reason":"Forward target is not a paired mesh peer"}"#.to_vec(),
                                         Err(_) => br#"{"status":"error","reason":"Invalid relay forward envelope"}"#.to_vec(),
                                     };
-                                    QuicFrame {
-                                        stream_type: STREAM_RELAY_FORWARD,
-                                        body: resp_body,
+                                        QuicFrame {
+                                            stream_type: STREAM_RELAY_FORWARD,
+                                            body: resp_body,
+                                        }
                                     }
-                                }
-                                STREAM_RELAY_DELIVER => {
-                                    let resp_body = match serde_json::from_slice::<
+                                    STREAM_RELAY_DELIVER => {
+                                        let resp_body = match serde_json::from_slice::<
                                         RelayForwardEnvelope,
                                     >(&body)
                                     {
@@ -598,34 +691,45 @@ pub async fn run_server_dispatch(
                                         }
                                         Err(_) => br#"{"status":"error","reason":"Invalid relay delivery envelope"}"#.to_vec(),
                                     };
-                                    QuicFrame {
-                                        stream_type: STREAM_RELAY_DELIVER,
-                                        body: resp_body,
+                                        QuicFrame {
+                                            stream_type: STREAM_RELAY_DELIVER,
+                                            body: resp_body,
+                                        }
                                     }
-                                }
-                                _ => QuicFrame {
-                                    stream_type,
-                                    body: vec![],
-                                },
-                            };
-                            let sent = core_crypto::quic_app::QuicAppManager::send_frame(
-                                &mut send, &response,
-                            )
-                            .await;
-                            let _ = send.finish();
-                            if !is_authorized {
-                                let _ = tokio::time::timeout(
-                                    std::time::Duration::from_millis(500),
-                                    send.stopped(),
+                                    _ => QuicFrame {
+                                        stream_type,
+                                        body: vec![],
+                                    },
+                                };
+                                let sent = core_crypto::quic_app::QuicAppManager::send_frame(
+                                    &mut send, &response,
                                 )
                                 .await;
-                            }
-                            if sent.is_ok()
-                                && let Some(ack_peer) = ack_peer_id
-                            {
-                                let _ = core_crypto::ratchet_consume_rekey_ack(ack_peer);
-                            }
-                        })
+                                let _ = send.finish();
+                                if !is_authorized {
+                                    let _ = tokio::time::timeout(
+                                        std::time::Duration::from_millis(500),
+                                        send.stopped(),
+                                    )
+                                    .await;
+                                }
+                                if sent.is_ok()
+                                    && let Some(ack_peer) = ack_peer_id
+                                {
+                                    let poll_ok =
+                                        serde_json::from_slice::<serde_json::Value>(&response.body)
+                                            .ok()
+                                            .and_then(|v| {
+                                                v.get("status")
+                                                    .and_then(|s| s.as_str())
+                                                    .map(|s| s != "error")
+                                            })
+                                            .unwrap_or(true);
+                                    if poll_ok {
+                                        let _ = core_crypto::ratchet_consume_rekey_ack(ack_peer);
+                                    }
+                                }
+                            })
                         };
 
                         if !now_authorized {

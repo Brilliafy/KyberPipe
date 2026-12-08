@@ -138,6 +138,7 @@ impl AppState {
         self.pairing.get_pairing_read()
     }
 
+    #[cfg(test)]
     pub fn get_sas_code(&self) -> String {
         self.pairing.get_sas_code()
     }

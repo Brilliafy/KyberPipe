@@ -208,6 +208,19 @@ fn peer_rekey_ack_packet(body: &[u8]) -> Option<Vec<u8>> {
     base64::Engine::decode(&base64::engine::general_purpose::STANDARD, tlv_b64).ok()
 }
 
+/// Parse an authenticated `Ping` TLV carried by relayed `STREAM_POLL` requests
+/// when neither `sync` nor `rekey_ack_encrypted` is present, preventing a
+/// compromised relay peer from spoofing `sender_endpoint_id` on `STREAM_RELAY_DELIVER`.
+fn peer_poll_auth_packet(body: &[u8]) -> Option<Vec<u8>> {
+    if body.is_empty() {
+        return None;
+    }
+    let v = serde_json::from_slice::<serde_json::Value>(body).ok()?;
+    let auth = v.get("poll_auth")?;
+    let tlv_b64 = auth.get("tlv_b64")?.as_str()?;
+    base64::Engine::decode(&base64::engine::general_purpose::STANDARD, tlv_b64).ok()
+}
+
 /// Dirty-flag gate for ratchet persistence (audit finding #11). The legacy
 /// code rewrote the whole `ratchet_sessions.json` AND performed the keyring
 /// watermark RPC on EVERY 2.5s poll — ~240k keyring writes/day even when
@@ -312,6 +325,8 @@ async fn build_poll_response(
         // additionally refuses resync across an unconsumed pending rekey,
         // enforces a persisted cumulative budget, and rate-limits per peer.
         let mut sync_authenticated = false;
+        let mut ack_authenticated = false;
+        let mut poll_auth_authenticated = false;
         if !peer.is_empty() {
             if let Some(data) = peer_sync_packet(&body) {
                 match core_crypto::ratchet_process_synchronize(peer.clone(), data) {
@@ -328,9 +343,6 @@ async fn build_poll_response(
                     }
                 }
             }
-            if relayed && need_sync && !sync_authenticated {
-                return (false, serde_json::Value::Null, None, None);
-            }
             // 2. Consumer for the phone's outbound RekeyAck (audit finding
             // #1): the phone attaches its encrypted ack of OUR outgoing
             // proposal to the poll request. Processing it commits our outgoing
@@ -338,16 +350,41 @@ async fn build_poll_response(
             // rekey_pending_confirm_queue would stay occupied forever.
             if let Some(data) = peer_rekey_ack_packet(&body) {
                 match core_crypto::ratchet_process_rekey_ack_binary(peer.clone(), data) {
-                    Ok(true) => tracing::info!(
-                        "[RekeyAck] Phone acked our outgoing rekey — committed (peer {peer})"
-                    ),
-                    Ok(false) => {}
+                    Ok(applied) => {
+                        ack_authenticated = true;
+                        if applied {
+                            tracing::info!(
+                                "[RekeyAck] Phone acked our outgoing rekey — committed (peer {peer})"
+                            );
+                        }
+                    }
                     Err(e) => {
                         tracing::info!("[RekeyAck] Phone RekeyAck not applied: {e}");
                     }
                 }
             }
-        } else if relayed && need_sync {
+            if let Some(data) = peer_poll_auth_packet(&body) {
+                match core_crypto::ratchet_decrypt_message_binary(peer.clone(), data) {
+                    Ok(pt) => {
+                        if let Ok(core_crypto::packets::KyberMessage::Ping { .. }) =
+                            core_crypto::packets::KyberMessage::from_json(&String::from_utf8_lossy(&pt))
+                        {
+                            poll_auth_authenticated = true;
+                        } else {
+                            tracing::warn!("[Poll] Relayed poll_auth TLV was not a Ping packet");
+                        }
+                    }
+                    Err(e) => {
+                        tracing::info!("[Poll] Relayed poll_auth TLV failed decryption: {e}");
+                    }
+                }
+            }
+            let relayed_authenticated =
+                sync_authenticated || ack_authenticated || poll_auth_authenticated;
+            if relayed && (!relayed_authenticated || (need_sync && !sync_authenticated)) {
+                return (false, serde_json::Value::Null, None, None);
+            }
+        } else if relayed {
             return (false, serde_json::Value::Null, None, None);
         }
 
@@ -434,7 +471,7 @@ async fn build_poll_response(
     if !auth_sync_ok {
         return serde_json::json!({
             "status": "error",
-            "reason": "Relayed need_sync requires authenticated sync TLV"
+            "reason": "Relayed poll requires authenticated ratchet payload"
         });
     }
 
@@ -537,14 +574,22 @@ mod tests {
     async fn relayed_poll_rejects_unauthenticated_need_sync_bypasses() {
         let state = Arc::new(AppState::default());
         for payload in [
+            br"".as_slice(),
+            br"{}".as_slice(),
+            br#"{"need_sync":false}"#.as_slice(),
             br#"{"need_sync":true}"#.as_slice(),
             br#"{"need_sync":true,"sync":null}"#.as_slice(),
             br#"{"need_sync":true,"sync":{}}"#.as_slice(),
             br#"{"need_sync":true,"sync":{"tlv_b64":"AAAA"}}"#.as_slice(),
+            br#"{"poll_auth":{"tlv_b64":"AAAA"}}"#.as_slice(),
         ] {
             let resp = handle_relayed_poll(payload.to_vec(), "peer-id".into(), state.clone()).await;
             let json: serde_json::Value = serde_json::from_slice(&resp).unwrap();
             assert_eq!(json["status"].as_str(), Some("error"));
+            assert!(
+                json.get("is_paired").is_none(),
+                "unauthenticated relayed poll must not leak pairing/connection state"
+            );
         }
     }
 }

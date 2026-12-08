@@ -285,11 +285,9 @@ fn constant_time_str_eq(a: &str, b: &str) -> bool {
 pub fn get_pairing_status(
     state: State<'_, std::sync::Arc<AppState>>,
 ) -> Result<PairingStatus, String> {
-    let (sas_code, _pending_key) = state.get_pairing_read();
     let is_paired = state.settings.lock().is_paired;
     Ok(PairingStatus {
         pending: state.is_pairing_pending(),
-        sas_code,
         is_paired,
         paired_device_name: state
             .settings
@@ -303,7 +301,6 @@ pub fn get_pairing_status(
 #[derive(serde::Serialize)]
 pub struct PairingStatus {
     pub pending: bool,
-    pub sas_code: String,
     pub is_paired: bool,
     pub paired_device_name: String,
 }
@@ -312,8 +309,10 @@ pub struct PairingStatus {
 pub async fn confirm_pairing_sas(
     verified_sas: String,
     paired_name: String,
+    token: String,
     state: State<'_, std::sync::Arc<AppState>>,
 ) -> Result<String, String> {
+    crate::commands::gate_tier2("confirm_pairing_sas", &token)?;
     perform_sas_confirmation(state.inner(), verified_sas, paired_name).await
 }
 

@@ -274,11 +274,36 @@ object PairingManager {
         } catch (directErr: Exception) {
             val homeRelay = settings.personalRelayEndpointId.trim()
             if (homeRelay.isNotEmpty() && homeRelay != targetEndpointId) {
+                var effectiveBody = bodyJson
+                if (streamType == 0x04.toUByte()) {
+                    val json = runCatching { JSONObject(bodyJson) }.getOrNull() ?: JSONObject()
+                    if (!json.has("sync") && !json.has("rekey_ack_encrypted") && !json.has("poll_auth")) {
+                        val peer = settings.peerRatchetIdentity
+                        if (peer.isNotEmpty()) {
+                            val pingJson = JSONObject()
+                                .put("type", "Ping")
+                                .put("payload", JSONObject().put("timestamp", System.currentTimeMillis()))
+                                .toString()
+                            val tlv = uniffi.core_crypto.ratchetEncryptMessageBinary(
+                                peer,
+                                pingJson.toByteArray(Charsets.UTF_8),
+                            )
+                            json.put(
+                                "poll_auth",
+                                JSONObject().put(
+                                    "tlv_b64",
+                                    android.util.Base64.encodeToString(tlv, android.util.Base64.NO_WRAP),
+                                ),
+                            )
+                            effectiveBody = json.toString()
+                        }
+                    }
+                }
                 val respBytes = uniffi.core_crypto.meshSendRelayForward(
                     relayPeerId = homeRelay,
                     targetEndpointId = targetEndpointId,
                     innerStreamType = streamType,
-                    encryptedPayload = bodyJson.toByteArray(Charsets.UTF_8),
+                    encryptedPayload = effectiveBody.toByteArray(Charsets.UTF_8),
                 )
                 return String(respBytes, Charsets.UTF_8)
             }
@@ -314,8 +339,8 @@ object PairingManager {
         val hostIp = json.optString("local_ip", "")
         val endpointId = json.optString("endpoint_id", "").trim()
         val serverCertHash = json.optString("server_cert_hash", "").trim()
-        if (serverCertHash.isNotEmpty() && !endpointId.equals(serverCertHash, ignoreCase = true)) {
-            Log.e(TAG, "Pairing aborted: endpoint_id does not match server_cert_hash pin")
+        if (serverCertHash.isEmpty() || !endpointId.equals(serverCertHash, ignoreCase = true)) {
+            Log.e(TAG, "Pairing aborted: missing or mismatched server_cert_hash pin")
             return null
         }
         val rawRelayUrl = json.optString("relay_url", "").trim()

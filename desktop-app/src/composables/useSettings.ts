@@ -45,6 +45,13 @@ export function useSettings() {
     }
   });
 
+  let lastNetworkSnapshot = {
+    directP2pEnabled: true,
+    personalRelayEnabled: false,
+    customRelayUrl: "",
+    inboundClipboardEnabled: true,
+  };
+
   const loadSettings = async () => {
     try {
       const settings = await invoke<any>("get_settings");
@@ -61,13 +68,31 @@ export function useSettings() {
       personalRelayEnabled.value = settings.personal_relay_enabled || false;
       customRelayUrl.value = settings.custom_relay_url || "";
       inboundClipboardEnabled.value = settings.inbound_clipboard_enabled !== false;
+      lastNetworkSnapshot = {
+        directP2pEnabled: directP2pEnabled.value,
+        personalRelayEnabled: personalRelayEnabled.value,
+        customRelayUrl: customRelayUrl.value.trim(),
+        inboundClipboardEnabled: inboundClipboardEnabled.value,
+      };
     } catch (e) {
       console.error("Load settings error:", e);
     }
   };
 
   const saveSettings = async () => {
+    const trimmedRelay = customRelayUrl.value.trim();
+    const networkChanged =
+      directP2pEnabled.value !== lastNetworkSnapshot.directP2pEnabled ||
+      personalRelayEnabled.value !== lastNetworkSnapshot.personalRelayEnabled ||
+      trimmedRelay !== lastNetworkSnapshot.customRelayUrl ||
+      inboundClipboardEnabled.value !== lastNetworkSnapshot.inboundClipboardEnabled;
     try {
+      let token: string | undefined;
+      if (networkChanged) {
+        token = await invoke<string>("request_privilege_token", {
+          action: "save_network_settings",
+        });
+      }
       await invoke("save_settings", {
         deviceName: deviceName.value,
         devicePicture: devicePicture.value,
@@ -79,9 +104,22 @@ export function useSettings() {
         personalRelayEnabled: personalRelayEnabled.value,
         customRelayUrl: customRelayUrl.value,
         inboundClipboardEnabled: inboundClipboardEnabled.value,
+        token,
       });
+      lastNetworkSnapshot = {
+        directP2pEnabled: directP2pEnabled.value,
+        personalRelayEnabled: personalRelayEnabled.value,
+        customRelayUrl: trimmedRelay,
+        inboundClipboardEnabled: inboundClipboardEnabled.value,
+      };
     } catch (e) {
       console.error("Save settings error:", e);
+      if (networkChanged) {
+        directP2pEnabled.value = lastNetworkSnapshot.directP2pEnabled;
+        personalRelayEnabled.value = lastNetworkSnapshot.personalRelayEnabled;
+        customRelayUrl.value = lastNetworkSnapshot.customRelayUrl;
+        inboundClipboardEnabled.value = lastNetworkSnapshot.inboundClipboardEnabled;
+      }
     }
   };
 

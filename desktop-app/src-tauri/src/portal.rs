@@ -11,7 +11,7 @@ pub fn is_flatpak() -> bool {
 /// attacker-controlled SMS/notification content reaching a notification must
 /// never carry <a href=...>, <img src=...>, etc. Sanitizing here covers EVERY
 /// call path (send_desktop_notification, push_notification_packet, SMS).
-fn sanitize_notification_text(s: &str) -> String {
+pub(crate) fn sanitize_notification_text(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut in_tag = false;
     for c in s.chars() {

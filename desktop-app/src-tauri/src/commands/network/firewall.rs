@@ -43,9 +43,7 @@ pub fn check_firewall(state: State<'_, std::sync::Arc<AppState>>) -> FirewallSta
     };
 
     if let Some(fw_cmd) = resolve_system_bin(&["firewall-cmd"])
-        && let Ok(out) = std::process::Command::new(&fw_cmd)
-            .arg("--state")
-            .output()
+        && let Ok(out) = std::process::Command::new(&fw_cmd).arg("--state").output()
     {
         let active = String::from_utf8_lossy(&out.stdout).trim() == "running";
         status.firewalld_active = active;

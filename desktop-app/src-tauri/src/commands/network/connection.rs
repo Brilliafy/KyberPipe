@@ -63,11 +63,26 @@ pub fn set_connection_status_full(
     color: String,
     state: State<'_, std::sync::Arc<AppState>>,
 ) -> Result<(), String> {
-    if state.settings.lock().is_paired && status == "DISCONNECTED" {
+    let is_paired = state.settings.lock().is_paired;
+    if is_paired && status == "DISCONNECTED" {
         return Err(
             "Cannot disconnect an active pairing via set_connection_status_full — use delete_connection"
                 .to_string(),
         );
+    }
+    if (status == "ACTIVE" || color == "green")
+        && (!is_paired || !core_crypto::quic_bridge::is_quic_connected())
+    {
+        return Err(
+            "Cannot report ACTIVE connection without an active paired QUIC link".to_string(),
+        );
+    }
+    if !matches!(
+        status.as_str(),
+        "DISCONNECTED" | "DISCONNECTED (No paired device)" | "WAITING FOR COMPANION" | "ACTIVE"
+    ) || !matches!(color.as_str(), "red" | "yellow" | "green")
+    {
+        return Err("Invalid connection status or color".to_string());
     }
     state.set_connection(status, method, color);
     Ok(())

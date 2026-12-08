@@ -35,6 +35,7 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::AsyncReadExt;
 use tracing::{info, warn};
 
 /// KyberPipe `iroh` QUIC ALPN for v2 PQC hybrid + Noise E2E streams.
@@ -188,7 +189,10 @@ pub fn validate_relay_url(raw: &str) -> Result<String, KyberError> {
     Ok(trimmed.to_string())
 }
 
-pub(crate) fn is_allowed_direct_candidate(sock: &SocketAddr, allow_loopback_for_test: bool) -> bool {
+pub(crate) fn is_allowed_direct_candidate(
+    sock: &SocketAddr,
+    allow_loopback_for_test: bool,
+) -> bool {
     if sock.port() == 0 {
         return false;
     }
@@ -532,7 +536,7 @@ pub async fn recv_mesh_header(recv: &mut RecvStream) -> Result<(u8, usize), Kybe
     Ok((stream_type, body_len))
 }
 
-/// Read the bounded frame body after header authorization.
+/// Read the bounded frame body incrementally after header authorization.
 pub async fn recv_mesh_body(recv: &mut RecvStream, body_len: usize) -> Result<Vec<u8>, KyberError> {
     if body_len > MAX_MESH_FRAME_BYTES {
         return Err(KyberError::NetworkError(format!(
@@ -542,10 +546,18 @@ pub async fn recv_mesh_body(recv: &mut RecvStream, body_len: usize) -> Result<Ve
     if body_len == 0 {
         return Ok(Vec::new());
     }
-    let mut body = vec![0u8; body_len];
-    recv.read_exact(&mut body)
+    let mut body = Vec::with_capacity(body_len.min(8192));
+    let mut limited = recv.take(body_len as u64);
+    limited
+        .read_to_end(&mut body)
         .await
         .map_err(|e| KyberError::NetworkError(format!("Mesh body read failed: {e}")))?;
+    if body.len() != body_len {
+        return Err(KyberError::NetworkError(format!(
+            "Mesh body truncated: expected {body_len} bytes, got {}",
+            body.len()
+        )));
+    }
     Ok(body)
 }
 
@@ -557,12 +569,7 @@ pub async fn recv_mesh_body(recv: &mut RecvStream, body_len: usize) -> Result<Ve
 pub fn is_allowed_relay_inner_stream(stream_type: u8) -> bool {
     matches!(
         stream_type,
-        STREAM_CLIPBOARD
-            | STREAM_MEDIA
-            | STREAM_POLL
-            | STREAM_REKEY_ACK
-            | STREAM_SMS
-            | STREAM_FILE
+        STREAM_CLIPBOARD | STREAM_MEDIA | STREAM_POLL | STREAM_REKEY_ACK | STREAM_SMS | STREAM_FILE
     )
 }
 
@@ -661,8 +668,8 @@ pub async fn forward_attributed_envelope(
             "Forwarded E2E payload exceeds size cap".into(),
         ));
     }
-    let encoded = serde_json::to_vec(envelope)
-        .map_err(|e| KyberError::SerializationError(e.to_string()))?;
+    let encoded =
+        serde_json::to_vec(envelope).map_err(|e| KyberError::SerializationError(e.to_string()))?;
     if encoded.len() > MAX_MESH_FRAME_BYTES {
         return Err(KyberError::NetworkError(
             "RelayForwardEnvelope exceeds frame size cap".into(),
