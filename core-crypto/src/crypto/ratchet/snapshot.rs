@@ -12,7 +12,13 @@ use crate::error::KyberError;
 use std::collections::{HashMap, VecDeque};
 use zeroize::Zeroizing;
 
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+/// AUDIT P2-3 (LOW): the DTO holds the session's full secret material (root
+/// key, chain keys, ML-KEM/X25519 secret halves, skip keys). It derives
+/// `Zeroize`/`ZeroizeOnDrop` so every clone — including the `RatchetSnapshot`
+/// materialized by the import path (`ratchet_import_session_impl` →
+/// `serde_json::from_slice`) — is wiped from heap on drop instead of
+/// surviving in freed memory.
+#[derive(Clone, serde::Serialize, serde::Deserialize, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
 pub struct RatchetSnapshot {
     pub root_key: [u8; 32],
     pub sending_chain_key: [u8; 32],
@@ -98,9 +104,11 @@ pub struct RatchetSnapshot {
     /// Cumulative forward advancement budget consumed by resyncs (audit #4).
     #[serde(default)]
     pub resync_forward_total: u64,
-    /// Whether this side initiated the session (desktop = initiator). Used as
-    /// the deterministic tie-break for the two-sided rekey race (audit #5):
-    /// the initiator's proposal always takes precedence over the responder's.
+    /// Whether this side initiated the session (desktop = initiator).
+    /// INFORMATIONAL ONLY (audit P1-3): persisted for diagnostics; it is NOT
+    /// the two-sided rekey race tie-break — that is the payload-anchored
+    /// public-key comparison in `resolve_rekey_race_and_ack` (audit #3
+    /// replaced the initiator-wins parity heuristic).
     #[serde(default)]
     pub is_initiator: bool,
     /// Rekey payload (x25519 pk, mlkem pk, KEM ciphertext) of the pending
@@ -114,6 +122,10 @@ pub struct RatchetSnapshot {
     /// path after a process restart.
     #[serde(default)]
     pub pending_proposal_attached_at_unix: Option<u64>,
+    #[serde(default)]
+    pub aead_alg: crate::crypto::AeadAlgorithm,
+    #[serde(default)]
+    pub relay_e2e_key: [u8; 32],
 }
 
 impl DoubleRatchetState {
@@ -201,6 +213,8 @@ impl DoubleRatchetState {
             outgoing_rekey_payload: self.outgoing_proposal.rekey_payload.clone(),
             resync_forward_total: self.resync_forward_total,
             pending_proposal_attached_at_unix: self.incoming_proposal.attached_at_unix,
+            aead_alg: self.aead_alg,
+            relay_e2e_key: self.relay_e2e_key,
         }
     }
 
@@ -274,6 +288,11 @@ impl DoubleRatchetState {
             .enumerate()
             .map(|(idx, s)| RekeyCarrier {
                 carrier_seq: *s,
+                // A persisted confirm-queue entry was attached to a wire message
+                // before serialization — it is always a SENT carrier (audit
+                // P1-2: only `dh_ratchet_rekey` stages `sent=false` carriers,
+                // and those are attached before the snapshot can be taken).
+                sent: true,
                 // Monotonic stamp starts at "now" (Instant cannot be restored);
                 // the persisted wall-clock `attached_at_unix` below is what
                 // keeps the carrier aging across restarts (audit finding #8).
@@ -312,12 +331,12 @@ impl DoubleRatchetState {
         // Re-attach the persisted rekey payload to the (single) pending entry,
         // if one was stored. Timestamps are reset to now so the retry TTL
         // starts fresh after a restart.
-        if let Some((xpk, mpk, ct)) = snap.outgoing_rekey_payload.clone() {
-            if let Some(entry) = rekey_pending_confirm_queue.back_mut() {
-                entry.rekey_x25519_pk = xpk;
-                entry.rekey_mlkem_pk = mpk;
-                entry.rekey_ciphertext = ct;
-            }
+        if let Some((xpk, mpk, ct)) = snap.outgoing_rekey_payload.clone()
+            && let Some(entry) = rekey_pending_confirm_queue.back_mut()
+        {
+            entry.rekey_x25519_pk = xpk;
+            entry.rekey_mlkem_pk = mpk;
+            entry.rekey_ciphertext = ct;
         }
         let _ = &mut rekey_pending_confirm_queue;
         Ok(Self {
@@ -372,6 +391,8 @@ impl DoubleRatchetState {
             pending_rekey_ack_seq: snap.pending_rekey_ack_seq,
             is_initiator: snap.is_initiator,
             resync_forward_total: snap.resync_forward_total,
+            aead_alg: snap.aead_alg,
+            relay_e2e_key: snap.relay_e2e_key,
             // Transient (not persisted): the idempotent-peek cache starts empty.
             peeked_ack_cache: None,
         })

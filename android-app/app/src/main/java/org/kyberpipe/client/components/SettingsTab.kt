@@ -20,10 +20,9 @@ fun SettingsTab(
     onTriggerHandshake: () -> Unit,
     onAvatarPickerClick: () -> Unit,
     onSaveSettings: () -> Unit,
-    lanActive: Boolean,
-    wireguardActive: Boolean,
-    onLanToggled: (Boolean) -> Unit,
-    onWireguardToggled: (Boolean) -> Unit,
+    meshEndpointId: String,
+    activePathDescription: String,
+    onApplyMeshSettings: () -> Unit,
     localLogs: List<String> = emptyList(),
     onCopyStacktrace: () -> Unit = {},
     onExportDiagnosticLogs: () -> Unit = {},
@@ -47,13 +46,11 @@ fun SettingsTab(
             settings = settings,
             onSaveSettings = onSaveSettings
         )
-        SettingsConnectivitySection(
+        SettingsPrivacyPowerSection(
             settings = settings,
-            lanActive = lanActive,
-            wireguardActive = wireguardActive,
-            onLanToggled = onLanToggled,
-            onWireguardToggled = onWireguardToggled,
-            onSaveSettings = onSaveSettings
+            meshEndpointId = meshEndpointId,
+            activePathDescription = activePathDescription,
+            onApplyMeshSettings = onApplyMeshSettings
         )
         SettingsPairingSection(
             settings = settings,
@@ -61,16 +58,12 @@ fun SettingsTab(
             onPairingConfigChange = onPairingConfigChange,
             onTriggerHandshake = onTriggerHandshake
         )
-        SettingsNetworkSection(
-            settings = settings,
-            onSaveSettings = onSaveSettings
-        )
         SettingsKeyVaultSection(keyPairHandle = keyPairHandle)
         // AUDIT #14 (follow-up): the sensitive forwarding opt-ins, gated by
         // Android Keystore biometric confirmation when ENABLED.
         SettingsForwardingSection(
             settings = settings,
-            activity = LocalContext.current as androidx.fragment.app.FragmentActivity,
+            activity = androidx.activity.compose.LocalActivity.current as androidx.fragment.app.FragmentActivity,
             onSaveSettings = onSaveSettings
         )
         SettingsLogsSection(

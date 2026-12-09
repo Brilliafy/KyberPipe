@@ -1,14 +1,6 @@
 package org.kyberpipe.client.components
 
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -31,7 +23,6 @@ import androidx.compose.material3.Tab
 import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -43,7 +34,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import kotlinx.coroutines.delay
 
 
 @Composable
@@ -51,14 +41,12 @@ internal fun OverviewUnpairedSection(
     pairingConfigInput: String,
     onPairingConfigChange: (String) -> Unit,
     onTriggerHandshake: () -> Unit,
-    onPairMockDevice: (String) -> Unit
 ) {
     val colors = MaterialTheme.colorScheme
 
     // OVERVIEW PAGE PROMPT TO CONNECT (FILLS THE ENTIRE SCREEN)
     var selectedMethod by remember { mutableStateOf("manual") } // "manual", "qr", "audio"
     var isScanning by remember { mutableStateOf(false) }
-    var isListening by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
@@ -207,70 +195,26 @@ internal fun OverviewUnpairedSection(
                         modifier = Modifier.padding(16.dp),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
-                        if (!isListening) {
-                            Icon(
-                                imageVector = Icons.Default.Hearing,
-                                contentDescription = null,
-                                tint = colors.primary,
-                                modifier = Modifier.size(64.dp)
-                            )
-                            Spacer(modifier = Modifier.height(12.dp))
-                            Text(
-                                text = "Ultrasonic Handshake",
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = colors.onSurface
-                            )
-                            Spacer(modifier = Modifier.height(6.dp))
-                            Text(
-                                text = "Captures pairing credentials encoded in an inaudible 19.5 kHz audio beacon broadcasted by the PC.",
-                                fontSize = 11.sp,
-                                color = colors.onSurface.copy(alpha = 0.6f),
-                                textAlign = androidx.compose.ui.text.style.TextAlign.Center
-                            )
-                            Spacer(modifier = Modifier.height(12.dp))
-                            Button(
-                                onClick = { isListening = true },
-                                colors = ButtonDefaults.buttonColors(containerColor = colors.primary),
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Text("Listen for Beacon")
-                            }
-                        } else {
-                            val infiniteTransition = rememberInfiniteTransition()
-                            val pulse by infiniteTransition.animateFloat(
-                                initialValue = 10f,
-                                targetValue = 60f,
-                                animationSpec = infiniteRepeatable(
-                                    animation = tween(1200, easing = FastOutSlowInEasing),
-                                    repeatMode = RepeatMode.Restart
-                                )
-                            )
-
-                            LaunchedEffect(Unit) {
-                                delay(3000)
-                                onPairMockDevice("Ultrasonic Node")
-                            }
-
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(160.dp)
-                                    .background(colors.surface, shape = RoundedCornerShape(8.dp)),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(pulse.dp)
-                                        .background(colors.primary.copy(alpha = 0.3f), shape = RoundedCornerShape(100.dp))
-                                )
-                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                    Text("Listening for 19.5kHz soundwaves...", color = colors.primary, fontSize = 11.sp)
-                                    Spacer(modifier = Modifier.height(4.dp))
-                                    Text("Spectral spike detected at 19,531 Hz", color = Color.Green, fontSize = 9.sp, fontWeight = FontWeight.Bold)
-                                }
-                            }
-                        }
+                        Icon(
+                            imageVector = Icons.Default.Hearing,
+                            contentDescription = null,
+                            tint = colors.primary,
+                            modifier = Modifier.size(64.dp)
+                        )
+                        Spacer(modifier = Modifier.height(12.dp))
+                        Text(
+                            text = "Ultrasonic Pairing Unavailable",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = colors.onSurface
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = "Acoustic beacon pairing is not supported in this build. Use QR Scan or Manual Config to verify the host certificate pin and SAS code.",
+                            fontSize = 11.sp,
+                            color = colors.onSurface.copy(alpha = 0.6f),
+                            textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                        )
                     }
                 }
             }

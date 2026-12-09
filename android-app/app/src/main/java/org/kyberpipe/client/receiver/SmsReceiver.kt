@@ -18,6 +18,7 @@ class SmsReceiver : BroadcastReceiver() {
         val ctx = context ?: return
 
         val bundle = intent.extras ?: return
+        @Suppress("DEPRECATION")
         val pdus = bundle.get("pdus") as? Array<*> ?: return
         val format = bundle.getString("format")
 
@@ -65,13 +66,17 @@ class SmsReceiver : BroadcastReceiver() {
                 // the SmsForwarder's single background worker, which encrypts
                 // AND sends. The main thread only does the cheap packet
                 // construction above.
-                val settings = org.kyberpipe.client.utils.SettingsManager(ctx)
-                val peer = settings.peerRatchetIdentity
-                // Forward only when paired AND the user has explicitly enabled
-                // SMS forwarding (audit finding #14 — opt-in, default OFF).
-                if (settings.isPaired && settings.smsForwardingEnabled && peer.isNotEmpty()) {
-                    SmsForwarder.enqueueEncryptAndSend(ctx, peer, jsonPacket.toByteArray())
-                }
+                //
+                // AUDIT P2-3 (MEDIUM): the Keystore-backed SettingsManager
+                // construction + encrypted consent/peer reads are deferred to
+                // the worker too. The legacy code built SettingsManager (two
+                // Keystore ops) and ran three EncryptedSharedPreferences
+                // decrypts per SMS on the main thread — an SMS flood blew the
+                // broadcast receiver's shared ANR budget before the forward
+                // rate limit was even consulted. The worker re-resolves the
+                // consent gate (`isPaired` + `smsForwardingEnabled` + peer)
+                // and drops unauthorized messages there.
+                SmsForwarder.enqueueEncryptAndSend(ctx, jsonPacket.toByteArray())
             } catch (e: Exception) {
                 Log.e("KyberpipeSmsReceiver", "Failed to create SMS packet: ${e.message}")
             }
@@ -104,13 +109,18 @@ class SmsReceiver : BroadcastReceiver() {
                     NotificationChannel(channelId, "SMS Approval", NotificationManager.IMPORTANCE_HIGH)
                 )
             }
+            val notifId = (recipient.hashCode() * 31) xor body.hashCode() xor System.currentTimeMillis().toInt()
+            val approveRequestCode = (notifId shl 1)
+            val denyRequestCode = (notifId shl 1) or 1
             val approveIntent = Intent(context, SmsApprovalReceiver::class.java).apply {
                 action = "APPROVE_SMS"
                 putExtra("recipient", recipient)
                 putExtra("body", body)
+                putExtra("notif_id", notifId)
             }
             val denyIntent = Intent(context, SmsApprovalReceiver::class.java).apply {
                 action = "DENY_SMS"
+                putExtra("notif_id", notifId)
             }
             // The approval prompt MUST show the exact number and the message
             // body before the user approves (audit finding #14): the title
@@ -121,14 +131,25 @@ class SmsReceiver : BroadcastReceiver() {
                 .setContentTitle("Send SMS to $recipient?")
                 .setContentText(body.take(100))
                 .setSmallIcon(android.R.drawable.ic_dialog_info)
+                .setAutoCancel(true)
                 .addAction(Notification.Action.Builder(
-                    null, "Approve", PendingIntent.getBroadcast(context, 0, approveIntent, PendingIntent.FLAG_IMMUTABLE)
+                    null, "Approve", PendingIntent.getBroadcast(
+                        context,
+                        approveRequestCode,
+                        approveIntent,
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                    )
                 ).build())
                 .addAction(Notification.Action.Builder(
-                    null, "Deny", PendingIntent.getBroadcast(context, 1, denyIntent, PendingIntent.FLAG_IMMUTABLE)
+                    null, "Deny", PendingIntent.getBroadcast(
+                        context,
+                        denyRequestCode,
+                        denyIntent,
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                    )
                 ).build())
                 .build()
-            notificationManager.notify(recipient.hashCode(), notification)
+            notificationManager.notify(notifId, notification)
         }
     }
 }
@@ -230,9 +251,16 @@ object SmsForwarder {
     /// receiver has a ~10s ANR budget. The single-threaded executor also
     /// serializes the encrypt against the poll engine's own native calls,
     /// eliminating session-Mutex contention between poll/SMS/media.
+    ///
+    /// AUDIT P2-3 (MEDIUM): the Keystore-backed consent/peer resolution ALSO
+    /// moved here. The legacy receiver opened SettingsManager (MasterKey +
+    /// EncryptedSharedPreferences init = two Keystore ops) and performed three
+    /// AES-GCM decrypts on the MAIN thread per SMS — an SMS flood could ANR
+    /// the broadcast receiver before the rate limiter ran. The worker is the
+    /// ONLY place SettingsManager is constructed for the SMS path; unauthorized
+    /// messages (not paired / forwarding disabled / no peer) are dropped here.
     fun enqueueEncryptAndSend(
         context: android.content.Context,
-        peer: String,
         plaintext: ByteArray,
     ) {
         if (desktopRecentlyFailed()) {
@@ -244,6 +272,19 @@ object SmsForwarder {
             return
         }
         executor.execute {
+            // All Keystore-backed SettingsManager reads happen on the worker.
+            val settings = org.kyberpipe.client.utils.SettingsManager(context)
+            val peer = settings.peerRatchetIdentity
+            // Forward only when paired AND the user has explicitly enabled SMS
+            // forwarding (audit finding #14 — opt-in, default OFF). The
+            // receiver no longer performs this gate on the main thread.
+            if (!settings.isPaired || !settings.smsForwardingEnabled || peer.isEmpty()) {
+                Log.d(
+                    TAG,
+                    "SMS forward skipped on worker: not paired or forwarding disabled (audit #14/#P2-3)"
+                )
+                return@execute
+            }
             val tlv = try {
                 uniffi.core_crypto.ratchetEncryptMessageBinary(peer, plaintext)
             } catch (e: Exception) {
@@ -271,41 +312,25 @@ object SmsForwarder {
         while (attempt < 2 && !forwarded) {
             try {
                 val settings = org.kyberpipe.client.utils.SettingsManager(context)
-                val hostIp = settings.pairedHostIp
-                // AUDIT F5: the same per-peer peer key the poll engine routes
-                // by (cert pin, falling back to the ratchet identity) — the SMS
-                // round-trip must hit the SAME connection/gate as the poll in a
-                // multi-peer mesh instead of the legacy ACTIVE_PEER API.
-                val peerKey = settings.serverCertPin.takeIf { it.isNotEmpty() }
-                    ?: settings.peerRatchetIdentity
-                // AUDIT F5: the ENTIRE connect + round-trip runs under the
-                // poll engine's shared per-peer gate. Only one QUIC round-trip
-                // per peer can exist at a time by construction, so the SMS no
-                // longer burns its retry budget on the Rust in-flight gate's
-                // bounded wait while a poll is mid-flight — it waits its turn
-                // and then sends. The gate is a plain (non-suspend) lock; this
-                // worker thread is the right place to block on it.
+                val targetEndpointId = settings.pairedEndpointId
+                // AUDIT F5: route by the peer's EndpointId so multi-peer meshes hit
+                // the same QUIC connection/gate as the poll engine.
                 val ok = org.kyberpipe.client.service.KyberPipePollEngine.withPeerRoundTrip {
-                    if (hostIp.isNotEmpty()) {
-                        var connected = false
+                    if (targetEndpointId.isNotEmpty()) {
                         try {
-                            connected = org.kyberpipe.client.PairingManager.connectWithIdentity(
-                                hostIp, 9876.toUShort(), settings.serverCertPin, context
+                            org.kyberpipe.client.PairingManager.connectMeshPeer(
+                                endpointId = targetEndpointId,
+                                relayUrl = settings.pairedRelayUrl.ifEmpty { null },
+                                directAddrs = emptyList(),
+                                context = context,
                             )
                         } catch (_: Exception) {}
-                        if (!connected) {
-                            try {
-                                connected = uniffi.core_crypto.quicConnect(
-                                    hostIp, 9876.toUShort(), settings.serverCertPin
-                                )
-                            } catch (_: Exception) {}
-                        }
-                    }
-                    // `quicSendAndRecvTo` reconnects internally via the peer's
-                    // registered connection / candidate set, so a failed
-                    // explicit connect above does not prevent the send.
-                    if (peerKey.isNotEmpty()) {
-                        uniffi.core_crypto.quicSendAndRecvTo(peerKey, 0x07.toUByte(), payload)
+                        org.kyberpipe.client.PairingManager.sendOrRelayToPeer(
+                            context = context,
+                            targetEndpointId = targetEndpointId,
+                            streamType = 0x07.toUByte(),
+                            bodyJson = payload,
+                        )
                     } else {
                         uniffi.core_crypto.quicSendAndRecv(0x07.toUByte(), payload)
                     }

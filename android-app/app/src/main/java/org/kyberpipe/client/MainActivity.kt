@@ -1,8 +1,11 @@
 package org.kyberpipe.client
 
+import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -12,7 +15,10 @@ import kotlinx.coroutines.*
 import org.kyberpipe.client.components.*
 import org.kyberpipe.client.crash.CrashLogger
 import org.kyberpipe.client.deeplink.DeepLinkHandler
+import org.kyberpipe.client.service.FileTransferClient
+import org.kyberpipe.client.service.KyberPipePollEngine
 import org.kyberpipe.client.service.PipeService
+import org.kyberpipe.client.state.ClipboardState
 import org.kyberpipe.client.utils.PermissionHelper
 import org.kyberpipe.client.utils.RatchetSessionRestorer
 import org.kyberpipe.client.utils.SettingsManager
@@ -30,6 +36,8 @@ class MainActivity : FragmentActivity() {
     // pairing token / cert pin — the UI must surface it before consuming the
     // payload.
     private val deepLinkWarning = mutableStateOf<String?>(null)
+    private val pendingSharedText = mutableStateOf<String?>(null)
+    private val pendingSharedUris = mutableStateOf<List<Uri>?>(null)
 
     // Image Picker Launcher
     private val pickImageLauncher = registerForActivityResult(
@@ -48,6 +56,12 @@ class MainActivity : FragmentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Prevent screenshots, screen recording, and recents-switcher previews
+        // from capturing QR keys, pairing frames, or synced clipboard secrets.
+        window.setFlags(
+            WindowManager.LayoutParams.FLAG_SECURE,
+            WindowManager.LayoutParams.FLAG_SECURE
+        )
         settingsManager = SettingsManager(this)
 
         CrashLogger.install(this)
@@ -67,6 +81,7 @@ class MainActivity : FragmentActivity() {
             deepLinkData.value = result.data
             deepLinkWarning.value = result.warning
         }
+        handleShareIntent(intent)
 
         setContent {
             var themeMode by remember { mutableStateOf(settingsManager.themeMode) }
@@ -89,6 +104,60 @@ class MainActivity : FragmentActivity() {
                         amoledMode = amoled
                     }
                 )
+
+                val sharedTextPrompt = pendingSharedText.value
+                if (sharedTextPrompt != null) {
+                    androidx.compose.material3.AlertDialog(
+                        onDismissRequest = { pendingSharedText.value = null },
+                        title = { androidx.compose.material3.Text("Send Shared Text to PC?") },
+                        text = {
+                            androidx.compose.material3.Text(
+                                "Another app shared text (${sharedTextPrompt.length} chars) with KyberPipe. Copy to clipboard and sync to your paired desktop?"
+                            )
+                        },
+                        confirmButton = {
+                            androidx.compose.material3.TextButton(onClick = {
+                                val text = sharedTextPrompt
+                                pendingSharedText.value = null
+                                sendSharedTextDirectly(text)
+                            }) {
+                                androidx.compose.material3.Text("Send")
+                            }
+                        },
+                        dismissButton = {
+                            androidx.compose.material3.TextButton(onClick = { pendingSharedText.value = null }) {
+                                androidx.compose.material3.Text("Cancel")
+                            }
+                        }
+                    )
+                }
+
+                val sharedUrisPrompt = pendingSharedUris.value
+                if (!sharedUrisPrompt.isNullOrEmpty()) {
+                    androidx.compose.material3.AlertDialog(
+                        onDismissRequest = { pendingSharedUris.value = null },
+                        title = { androidx.compose.material3.Text("Send Shared File(s) to PC?") },
+                        text = {
+                            androidx.compose.material3.Text(
+                                "Send ${sharedUrisPrompt.size} shared file(s) to your paired desktop?"
+                            )
+                        },
+                        confirmButton = {
+                            androidx.compose.material3.TextButton(onClick = {
+                                val uris = sharedUrisPrompt
+                                pendingSharedUris.value = null
+                                transferSharedFiles(uris)
+                            }) {
+                                androidx.compose.material3.Text("Send")
+                            }
+                        },
+                        dismissButton = {
+                            androidx.compose.material3.TextButton(onClick = { pendingSharedUris.value = null }) {
+                                androidx.compose.material3.Text("Cancel")
+                            }
+                        }
+                    )
+                }
             }
         }
     }
@@ -99,6 +168,124 @@ class MainActivity : FragmentActivity() {
         if (result.valid && result.data != null) {
             deepLinkData.value = result.data
             deepLinkWarning.value = result.warning
+        }
+        handleShareIntent(intent)
+    }
+
+    private fun isSafeExternalContentUri(uri: Uri): Boolean {
+        if (!uri.scheme.equals("content", ignoreCase = true)) return false
+        val authority = uri.authority ?: return false
+        return !authority.startsWith(packageName)
+    }
+
+    private fun handleShareIntent(intent: Intent?) {
+        if (intent == null) return
+        val action = intent.action
+        val type = intent.type ?: return
+
+        when (action) {
+            Intent.ACTION_SEND -> {
+                if (type.startsWith("text/")) {
+                    val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
+                    if (!sharedText.isNullOrEmpty()) {
+                        pendingSharedText.value = sharedText
+                    }
+                } else {
+                    @Suppress("DEPRECATION")
+                    val fileUri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                    } else {
+                        intent.getParcelableExtra(Intent.EXTRA_STREAM)
+                    }
+                    if (fileUri != null) {
+                        if (isSafeExternalContentUri(fileUri)) {
+                            pendingSharedUris.value = listOf(fileUri)
+                        } else {
+                            Toast.makeText(this, "Rejected unsafe file URI scheme", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
+            }
+            Intent.ACTION_SEND_MULTIPLE -> {
+                @Suppress("DEPRECATION")
+                val uris = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
+                }
+                val safeUris = uris?.filter(::isSafeExternalContentUri).orEmpty()
+                if (safeUris.isNotEmpty()) {
+                    pendingSharedUris.value = safeUris
+                } else if (!uris.isNullOrEmpty()) {
+                    Toast.makeText(this, "Rejected unsafe file URI scheme", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
+    private fun sendSharedTextDirectly(text: String) {
+        if (!settingsManager.isPaired) {
+            Toast.makeText(this, "KyberPipe: Device not paired with PC", Toast.LENGTH_LONG).show()
+            return
+        }
+        val targetEndpointId = settingsManager.pairedEndpointId
+        val peerId = settingsManager.peerRatchetIdentity
+        if (targetEndpointId.isEmpty() || peerId.isEmpty()) {
+            Toast.makeText(this, "KyberPipe: Missing paired peer identity", Toast.LENGTH_LONG).show()
+            return
+        }
+        mainScope.launch(Dispatchers.IO) {
+            try {
+                KyberPipePollEngine.withPeerRoundTrip {
+                    val tlv = uniffi.core_crypto.ratchetEncryptMessageBinary(
+                        peerId,
+                        text.toByteArray(Charsets.UTF_8),
+                    )
+                    val jsonBody = org.json.JSONObject().put(
+                        "encrypted_ratchet",
+                        org.json.JSONObject().put(
+                            "tlv_b64",
+                            android.util.Base64.encodeToString(tlv, android.util.Base64.NO_WRAP),
+                        ),
+                    ).toString()
+                    PairingManager.sendOrRelayToPeer(
+                        context = this@MainActivity,
+                        targetEndpointId = targetEndpointId,
+                        streamType = 0x02.toUByte(),
+                        bodyJson = jsonBody,
+                    )
+                }
+                KyberPipePollEngine.recordActivity()
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(this@MainActivity, "Synced text directly to paired desktop", Toast.LENGTH_SHORT).show()
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(this@MainActivity, "Failed to sync shared text: ${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    private fun transferSharedFiles(uris: List<Uri>) {
+        val peerId = settingsManager.peerRatchetIdentity
+        if (peerId.isEmpty()) {
+            Toast.makeText(this, "KyberPipe: Device not paired with PC", Toast.LENGTH_LONG).show()
+            return
+        }
+
+        Toast.makeText(this, "Sending ${uris.size} file(s) to PC...", Toast.LENGTH_SHORT).show()
+        mainScope.launch(Dispatchers.IO) {
+            for (uri in uris) {
+                val res = FileTransferClient.sendFile(this@MainActivity, uri, peerId)
+                withContext(Dispatchers.Main) {
+                    if (res.success) {
+                        Toast.makeText(this@MainActivity, "Sent ${res.fileName} to PC", Toast.LENGTH_SHORT).show()
+                    } else {
+                        Toast.makeText(this@MainActivity, "Send failed: ${res.error}", Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
         }
     }
 

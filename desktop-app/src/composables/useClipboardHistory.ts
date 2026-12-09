@@ -9,10 +9,10 @@ export interface ClipboardRecord {
 }
 
 /** Minimum spacing between gesture-triggered clipboard reads (ms). */
-const POLL_THROTTLE_MS = 1500;
+const POLL_THROTTLE_MS = 3000;
 
 /** User gestures that count as "the user is actively using the app". */
-const GESTURE_EVENTS = ["mousemove", "keydown", "pointerdown"] as const;
+const GESTURE_EVENTS = ["keydown", "pointerdown"] as const;
 
 /**
  * Clipboard history state + record helpers.
@@ -73,10 +73,10 @@ export function useClipboardHistory(deps?: { onSynced?: () => void }) {
   };
 
   const startClipboardSync = () => {
+    // Background OS clipboard reads are performed exclusively inside Rust's
+    // trusted poll handler (`read_real_clipboard_internal`) so the WebView
+    // never silently polls host clipboard contents on user gestures.
     stopClipboardSync();
-    for (const evt of GESTURE_EVENTS) {
-      document.addEventListener(evt, onGesture, { passive: true });
-    }
   };
 
   const stopClipboardSync = () => {

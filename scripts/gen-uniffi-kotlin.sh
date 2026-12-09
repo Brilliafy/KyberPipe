@@ -20,12 +20,12 @@ OUT_DIR="$ROOT_DIR/core-crypto/generated_kotlin"
 echo "=== Regenerating UniFFI Kotlin binding into core-crypto/generated_kotlin ==="
 
 # The binding must be generated against the SAME library the Android JNI build
-# produces. If no release .so exists yet, build one for the host first.
+# produces. Always run `cargo build --release` so changes to `core-crypto`
+# are never shadowed by a stale `libcore_crypto.so` (cargo makes unchanged
+# runs an instant no-op).
 LIB="$ROOT_DIR/target/release/libcore_crypto.so"
-if [ ! -f "$LIB" ]; then
-    echo "No release library — building host target first..."
-    (cd "$ROOT_DIR/core-crypto" && cargo build --release)
-fi
+echo "Ensuring host release library is up-to-date..."
+(cd "$ROOT_DIR/core-crypto" && cargo build --release)
 
 rm -rf "$OUT_DIR"
 mkdir -p "$OUT_DIR"

@@ -2,7 +2,9 @@ use crate::state::AppState;
 use tauri::State;
 
 fn read_copyq_clipboard() -> Result<String, String> {
-    let output = std::process::Command::new("copyq")
+    let bin = crate::commands::open::resolve_system_bin("copyq")
+        .ok_or_else(|| "copyq not found in standard system paths".to_string())?;
+    let output = std::process::Command::new(bin)
         .args(["read", "0"])
         .output()
         .map_err(|e| format!("Failed to execute copyq read: {e}"))?;
@@ -36,7 +38,9 @@ fn write_copyq_clipboard(text: &str) -> Result<(), String> {
         return Err("Clipboard payload contains null bytes".to_string());
     }
 
-    let mut child = std::process::Command::new("copyq")
+    let bin = crate::commands::open::resolve_system_bin("copyq")
+        .ok_or_else(|| "copyq not found in standard system paths".to_string())?;
+    let mut child = std::process::Command::new(bin)
         .args(["add", "-"])
         .stdin(std::process::Stdio::piped())
         .spawn()
@@ -74,21 +78,70 @@ fn has_display_session() -> bool {
     std::env::var("WAYLAND_DISPLAY").is_ok() || std::env::var("DISPLAY").is_ok()
 }
 
-/// Run `f` in a thread with a hard timeout, returning None on timeout. The
-/// underlying thread is detached (and dies with the process); this guarantees a
-/// blocking clipboard backend can never wedge the caller.
+/// A job submitted to the bounded clipboard worker pool (audit P2-1).
+type ClipboardJob = Box<dyn FnOnce() + Send + 'static>;
+
+/// Bounded worker pool for BLOCKING OS-clipboard operations (audit P2-1,
+/// MEDIUM). The legacy `with_timeout` spawned a DETACHED `std::thread` per
+/// call and leaked it on timeout — arboard's platform backends block
+/// indefinitely on a half-dead Wayland/X11 compositor, so every cache miss
+/// against a wedged backend (>= 1/s) leaked one permanently-blocked thread
+/// (each an 8 MiB stack VA reservation) and the process eventually hit the
+/// system thread cap. The pool is exactly ONE persistent worker thread behind
+/// a bounded (sync) queue: at most one clipboard op is ever blocked at a
+/// time, surplus requests are DROPPED (never queued unboundedly), and no
+/// thread is ever spawned per call. Callers still observe the same
+/// `recv_timeout` semantics — a wedged backend returns None after the timeout
+/// instead of hanging the caller.
+///
+/// Queue depth: 8. A wedged backend (one blocked op in the worker + 8 queued)
+/// bounds worst-case memory to a handful of small closures; requests beyond
+/// that are dropped. The worker itself is created once per process.
+const CLIPBOARD_POOL_QUEUE_DEPTH: usize = 8;
+
+fn clipboard_pool_tx() -> Option<std::sync::mpsc::SyncSender<ClipboardJob>> {
+    static POOL: std::sync::LazyLock<Option<std::sync::mpsc::SyncSender<ClipboardJob>>> =
+        std::sync::LazyLock::new(|| {
+            let (tx, rx) =
+                std::sync::mpsc::sync_channel::<ClipboardJob>(CLIPBOARD_POOL_QUEUE_DEPTH);
+            let spawned = std::thread::Builder::new()
+                .name("clipboard-worker".into())
+                .spawn(move || {
+                    // Drain until the channel disconnects. The sender lives
+                    // for the process lifetime, so the worker runs for the
+                    // process lifetime too. Jobs run serially — the OS
+                    // clipboard is a single shared resource, so serialization
+                    // is correct AND bounds concurrency to one.
+                    while let Ok(job) = rx.recv() {
+                        job();
+                    }
+                })
+                .is_ok();
+            if spawned { Some(tx) } else { None }
+        });
+    POOL.clone()
+}
+
+/// Run `f` on the bounded clipboard worker pool with a hard timeout, returning
+/// None on timeout or when the pool is saturated. The pool's single persistent
+/// worker means a blocking clipboard backend can never wedge the caller AND
+/// can never leak an unbounded number of threads (audit P2-1).
 pub(crate) fn with_timeout<T: Send + 'static>(
     timeout: std::time::Duration,
     f: impl FnOnce() -> T + Send + 'static,
 ) -> Option<T> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::Builder::new()
-        .name("clipboard-read".into())
-        .spawn(move || {
-            let _ = tx.send(f());
-        })
-        .ok()?;
-    rx.recv_timeout(timeout).ok()
+    let tx = clipboard_pool_tx()?;
+    let (res_tx, res_rx) = std::sync::mpsc::channel::<T>();
+    // Enqueue (bounded): if the worker is wedged and the queue is full, the
+    // job is DROPPED — the caller sees None, and no additional thread or
+    // unbounded queue growth ever occurs.
+    let job: ClipboardJob = Box::new(move || {
+        let _ = res_tx.send(f());
+    });
+    if tx.try_send(job).is_err() {
+        return None;
+    }
+    res_rx.recv_timeout(timeout).ok()
 }
 
 #[tauri::command]
@@ -106,19 +159,47 @@ pub fn read_real_clipboard(token: String) -> Result<String, String> {
     read_real_clipboard_internal()
 }
 
+/// Check if the current Wayland/X11 clipboard has password-manager sensitive hints
+/// (e.g. KeePassXC, 1Password, Bitwarden, KDE Klipper secret flag).
+pub fn is_clipboard_marked_sensitive() -> bool {
+    if std::env::var("WAYLAND_DISPLAY").is_ok()
+        && let Some(bin) = crate::commands::open::resolve_system_bin("wl-paste")
+        && let Ok(output) = std::process::Command::new(bin).arg("-l").output()
+        && output.status.success()
+    {
+        let targets = String::from_utf8_lossy(&output.stdout);
+        for line in targets.lines() {
+            let trimmed = line.trim();
+            if trimmed == "x-kde-passwordManagerHint"
+                || trimmed.starts_with("application/x-keepassxc")
+                || trimmed.starts_with("application/x-1password")
+                || trimmed.starts_with("application/x-bitwarden")
+                || trimmed == "application/x-secret"
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// The trusted Rust-side clipboard read (used by the poll loop and the gated
 /// Tauri command). No renderer involvement, so no gesture token is required
 /// here.
 pub fn read_real_clipboard_internal() -> Result<String, String> {
+    if is_clipboard_marked_sensitive() {
+        tracing::debug!("[Clipboard] Ignored sensitive clipboard payload (password manager)");
+        return Err("Sensitive clipboard content ignored".to_string());
+    }
+
     if has_display_session() {
         // Bounded native read: never let a wedged compositor connection block
         // the poll handler.
         if let Some(Ok(text)) = with_timeout(std::time::Duration::from_secs(3), || {
             arboard::Clipboard::new().and_then(|mut c| c.get_text())
-        }) {
-            if !text.is_empty() {
-                return Ok(text);
-            }
+        }) && !text.is_empty()
+        {
+            return Ok(text);
         }
     }
     // Fallbacks (bounded subprocesses).
@@ -184,10 +265,11 @@ pub fn write_real_clipboard(
 pub fn read_clipboard_fallback() -> Result<String, String> {
     // Run each helper with a hard timeout — `wl-paste`/`xclip`/`xsel` block
     // forever on a headless session and would otherwise hang the poll handler.
-    let run = |args: Vec<String>| -> Option<String> {
+    let run = |bin_name: &str, args: &'static [&'static str]| -> Option<String> {
+        let bin = crate::commands::open::resolve_system_bin(bin_name)?;
         with_timeout(std::time::Duration::from_secs(3), move || {
-            std::process::Command::new(&args[0])
-                .args(&args[1..])
+            std::process::Command::new(bin)
+                .args(args)
                 .output()
                 .ok()
                 .and_then(|o| {
@@ -200,20 +282,15 @@ pub fn read_clipboard_fallback() -> Result<String, String> {
         })
         .flatten()
     };
-    for candidate in [
-        vec!["wl-paste".to_string(), "-n".to_string()],
-        vec![
-            "xclip".to_string(),
-            "-selection".to_string(),
-            "clipboard".to_string(),
-            "-o".to_string(),
-        ],
-        vec!["xsel".to_string(), "-o".to_string(), "-b".to_string()],
+    for (bin_name, args) in [
+        ("wl-paste", &["-n"][..]),
+        ("xclip", &["-selection", "clipboard", "-o"][..]),
+        ("xsel", &["-o", "-b"][..]),
     ] {
-        if let Some(text) = run(candidate) {
-            if !text.trim().is_empty() {
-                return Ok(text);
-            }
+        if let Some(text) = run(bin_name, args)
+            && !text.trim().is_empty()
+        {
+            return Ok(text);
         }
     }
     read_copyq_clipboard()
@@ -248,66 +325,37 @@ fn wait_with_timeout(
 pub fn write_clipboard_fallback(text: &str) -> Result<(), String> {
     let mut last_err = None;
 
-    match std::process::Command::new("wl-copy")
-        .stdin(std::process::Stdio::piped())
-        .spawn()
-    {
-        Ok(mut child) => {
-            use std::io::Write;
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(text.as_bytes());
-            }
-            if let Some(status) = wait_with_timeout(&mut child, std::time::Duration::from_secs(5)) {
-                if status.success() {
-                    return Ok(());
+    for (bin_name, args) in [
+        ("wl-copy", &[][..]),
+        ("xclip", &["-selection", "clipboard"][..]),
+        ("xsel", &["-i", "-b"][..]),
+    ] {
+        let Some(bin) = crate::commands::open::resolve_system_bin(bin_name) else {
+            last_err = Some(format!("{bin_name} not found in standard system paths"));
+            continue;
+        };
+        match std::process::Command::new(bin)
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+        {
+            Ok(mut child) => {
+                use std::io::Write;
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(text.as_bytes());
                 }
-            } else {
-                last_err = Some("wl-copy timed out (no display session)".to_string());
-            }
-        }
-        Err(e) => last_err = Some(e.to_string()),
-    }
-
-    match std::process::Command::new("xclip")
-        .args(["-selection", "clipboard"])
-        .stdin(std::process::Stdio::piped())
-        .spawn()
-    {
-        Ok(mut child) => {
-            use std::io::Write;
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(text.as_bytes());
-            }
-            if let Some(status) = wait_with_timeout(&mut child, std::time::Duration::from_secs(5)) {
-                if status.success() {
-                    return Ok(());
+                if let Some(status) =
+                    wait_with_timeout(&mut child, std::time::Duration::from_secs(5))
+                {
+                    if status.success() {
+                        return Ok(());
+                    }
+                } else {
+                    last_err = Some(format!("{bin_name} timed out (no display session)"));
                 }
-            } else {
-                last_err = Some("xclip timed out (no display session)".to_string());
             }
+            Err(e) => last_err = Some(e.to_string()),
         }
-        Err(e) => last_err = Some(e.to_string()),
-    }
-
-    match std::process::Command::new("xsel")
-        .args(["-i", "-b"])
-        .stdin(std::process::Stdio::piped())
-        .spawn()
-    {
-        Ok(mut child) => {
-            use std::io::Write;
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(text.as_bytes());
-            }
-            if let Some(status) = wait_with_timeout(&mut child, std::time::Duration::from_secs(5)) {
-                if status.success() {
-                    return Ok(());
-                }
-            } else {
-                last_err = Some("xsel timed out (no display session)".to_string());
-            }
-        }
-        Err(e) => last_err = Some(e.to_string()),
     }
 
     write_copyq_clipboard(text).map_err(|e| {

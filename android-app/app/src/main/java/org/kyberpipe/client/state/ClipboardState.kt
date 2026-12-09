@@ -3,8 +3,11 @@ package org.kyberpipe.client.state
 import android.content.ClipboardManager
 import android.content.Context
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshots.SnapshotStateList
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -37,6 +40,22 @@ class ClipboardState(
         clipboardManager.addPrimaryClipChangedListener {
             val clipData = clipboardManager.primaryClip
             if (clipData != null && clipData.itemCount > 0) {
+                // Zero-Trust: filter sensitive clipboard data (e.g. 1Password, Bitwarden, KeePass, incognito)
+                val description = clipData.description
+                if (description != null) {
+                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                        if (description.extras?.getBoolean(android.content.ClipDescription.EXTRA_IS_SENSITIVE, false) == true) {
+                            addLog("[Clipboard] Ignored sensitive clipboard payload (EXTRA_IS_SENSITIVE)")
+                            return@addPrimaryClipChangedListener
+                        }
+                    }
+                    if (description.extras?.getBoolean("android.content.extra.IS_SENSITIVE", false) == true ||
+                        description.extras?.getBoolean("is_sensitive", false) == true) {
+                        addLog("[Clipboard] Ignored sensitive clipboard payload (password manager)")
+                        return@addPrimaryClipChangedListener
+                    }
+                }
+
                 val text = clipData.getItemAt(0).text?.toString() ?: ""
                 if (text.isNotEmpty()) {
                     val exists = clipboardList.any { it.text == text }
@@ -53,31 +72,32 @@ class ClipboardState(
                         addLog("[Clipboard] Intercepted new primary clip (${text.length} chars)")
 
                         if (settings.isPaired) {
-                            val hostIp = settings.pairedHostIp
+                            val targetEndpointId = settings.pairedEndpointId
                             val peer = settings.peerRatchetIdentity
-                            if (hostIp.isNotEmpty() && peer.isNotEmpty()) {
-                                // Audit finding F7: encrypt with the ratchet
-                                // (binary TLV) — no raw key bytes.
-                                val tlv = try {
-                                    uniffi.core_crypto.ratchetEncryptMessageBinary(peer, text.toByteArray())
-                                } catch (e: Exception) {
-                                    addLog("[Clipboard] Ratchet encrypt failed: ${e.message}")
-                                    null
-                                }
-                                if (tlv != null) {
-                                    val jsonBody = JSONObject().put("encrypted_ratchet", JSONObject()
-                                        .put("tlv_b64", android.util.Base64.encodeToString(tlv, android.util.Base64.NO_WRAP))
-                                    ).toString()
-                                    // Clipboard sync with debounce + single in-flight.
-                                    clipboardSyncJob?.cancel()
-                                    clipboardSyncJob = CoroutineScope(Dispatchers.IO).launch {
-                                        delay(500)
-                                        if (!isActive) return@launch
-                                        try {
-                                            uniffi.core_crypto.quicSendAndRecv(0x02.toUByte(), jsonBody)
-                                        } catch (e: Exception) {
-                                            addLog("[Clipboard] QUIC sync failed: ${e.message}")
+                            if (targetEndpointId.isNotEmpty() && peer.isNotEmpty()) {
+                                // Coalesce rapid OS clipboard updates into a 75ms window
+                                // BEFORE calling ratchetEncryptMessageBinary so a cancelled
+                                // debounce job never drops an already-encrypted rekey carrier.
+                                clipboardSyncJob?.cancel()
+                                clipboardSyncJob = CoroutineScope(Dispatchers.IO).launch {
+                                    delay(75L)
+                                    if (!isActive) return@launch
+                                    try {
+                                        org.kyberpipe.client.service.KyberPipePollEngine.withPeerRoundTrip {
+                                            val tlv = uniffi.core_crypto.ratchetEncryptMessageBinary(peer, text.toByteArray())
+                                            val jsonBody = JSONObject().put("encrypted_ratchet", JSONObject()
+                                                .put("tlv_b64", android.util.Base64.encodeToString(tlv, android.util.Base64.NO_WRAP))
+                                            ).toString()
+                                            org.kyberpipe.client.PairingManager.sendOrRelayToPeer(
+                                                context = context,
+                                                targetEndpointId = targetEndpointId,
+                                                streamType = 0x02.toUByte(),
+                                                bodyJson = jsonBody,
+                                            )
                                         }
+                                        org.kyberpipe.client.service.KyberPipePollEngine.recordActivity()
+                                    } catch (e: Exception) {
+                                        addLog("[Clipboard] Mesh sync failed: ${e.message}")
                                     }
                                 }
                             }
@@ -149,26 +169,73 @@ fun rememberClipboardState(
 }
 
 /**
- * `useMediaState` — the media-action feature state (audit #8 follow-up). The
- * poll slice that triggers a remote media action is one line; it stays in its
- * own tiny holder so MainScreen (the router) never touches NotificationHook.
+ * `useMediaState` — the media-action feature state (audit #8 follow-up +
+ * P4-1(b)). The desktop's `pending_media_action` is NO LONGER fired
+ * automatically: it is surfaced as a phone-side confirmation dialog
+ * ([pendingTrigger]) and the foreign PendingIntent is fired only when the
+ * phone user explicitly approves ([confirmPending]). This mirrors the
+ * desktop's native-gesture token model — a compromised desktop renderer
+ * cannot initiate phone-side actions without the phone user's consent.
  */
+data class MediaTriggerRequest(
+    val index: Int,
+    val actionTitle: String,
+    val packageName: String,
+)
+
 class MediaState(
     private val context: Context,
     private val addLog: (String) -> Unit,
 ) {
+    /// Phone-side confirmation request awaiting the user's Allow/Deny (audit
+    /// P4-1(b)). Non-null renders the dialog; cleared by confirm/dismiss.
+    var pendingTrigger by mutableStateOf<MediaTriggerRequest?>(null)
+        private set
+
     fun onPollUpdate(update: KyberPipePollEngine.PollUpdate) {
         update.pendingMediaAction?.let { idx ->
-            // AUDIT F9/F15: `triggerMediaAction` now returns whether the
-            // action was actually dispatched (rate-limited / stale-index
-            // triggers are refused) — log the truth, not the intent.
-            val sent = org.kyberpipe.client.receiver.NotificationHook.triggerMediaAction(idx)
-            if (sent) {
-                addLog("[Media] Triggered media action index $idx from PC")
+            val info = org.kyberpipe.client.receiver.NotificationHook
+                .peekPendingMediaAction(idx)
+            if (info != null) {
+                val settings = org.kyberpipe.client.utils.SettingsManager(context)
+                val policy = settings.mediaControlPolicy
+                if (policy == "always_allow" && settings.isPaired) {
+                    val sent = org.kyberpipe.client.receiver.NotificationHook.triggerMediaAction(idx)
+                    if (sent) {
+                        addLog("[Media] Triggered media action '${info.first}' from PC (policy: always_allow)")
+                    } else {
+                        addLog("[Media] Media action index $idx not dispatched (stale or rate-limited)")
+                    }
+                } else if (policy == "ask_first") {
+                    pendingTrigger = MediaTriggerRequest(idx, info.first, info.second)
+                } else {
+                    addLog("[Media] Media action from PC blocked by policy ($policy)")
+                }
             } else {
                 addLog("[Media] Media action index $idx not dispatched (stale, out-of-range, or rate-limited)")
             }
         }
+    }
+
+    /// The phone user approved — now (and only now) fire the PendingIntent.
+    /// `triggerMediaAction` still enforces the TTL/freshness and the 5s
+    /// rate limit and returns whether the send actually happened.
+    fun confirmPending() {
+        val req = pendingTrigger ?: return
+        pendingTrigger = null
+        val sent = org.kyberpipe.client.receiver.NotificationHook.triggerMediaAction(req.index)
+        if (sent) {
+            addLog("[Media] Triggered media action index ${req.index} from PC (approved on phone)")
+        } else {
+            addLog("[Media] Media action index ${req.index} not dispatched (stale or rate-limited)")
+        }
+    }
+
+    /// The phone user denied — drop the request without firing.
+    fun dismissPending() {
+        val req = pendingTrigger ?: return
+        pendingTrigger = null
+        addLog("[Media] Media action index ${req.index} rejected on phone (user denied)")
     }
 }
 

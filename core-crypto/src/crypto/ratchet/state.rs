@@ -1,4 +1,4 @@
-use super::super::{generate_hybrid_keypair, HybridKeyPair, KyberError, RATCHET_REKEY_INTERVAL};
+use super::super::{HybridKeyPair, KyberError, RATCHET_REKEY_INTERVAL, generate_hybrid_keypair};
 use super::derive::derive_chain_keys_from_root;
 use super::resync::SkipKeyMap;
 use super::tlv::RatchetEncryptedMessage;
@@ -13,7 +13,15 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 /// surface owns a single module. Re-exported here so existing
 /// `super::state::now_unix_secs()` / `INCOMING_REKEY_TTL_SECS` call sites keep
 /// resolving unchanged.
-pub(crate) use super::policy::{now_unix_secs, INCOMING_REKEY_TTL_SECS, SEEN_SET_MAX};
+pub(crate) use super::policy::{INCOMING_REKEY_TTL_SECS, SEEN_SET_MAX, now_unix_secs};
+
+/// Process-wide count of rekey confirm-queue invariant violations (audit P1-3).
+/// The invariant guards the stale-carrier-poison defense (audit #2) and is now
+/// checked in ALL builds; this counter lets a release deployment's health/
+/// diagnostic surface observe the failure class even when the flight recorder
+/// is disabled. Monotonic; exposed for tests and diagnostics.
+pub(crate) static REKEY_QUEUE_INVARIANT_VIOLATIONS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 /// A pending outgoing rekey confirmation. Retains the full rekey payload so an
 /// unacknowledged proposal can be RE-SENT on a later message (never
@@ -22,8 +30,16 @@ pub(crate) use super::policy::{now_unix_secs, INCOMING_REKEY_TTL_SECS, SEEN_SET_
 #[derive(Clone)]
 pub struct RekeyCarrier {
     /// Send-space sequence number of the message that currently carries the
-    /// rekey payload. The peer's RekeyAck carries this value back.
+    /// rekey payload. The peer's RekeyAck carries this value back. Provisional
+    /// (0) until the carrier is first attached by `ratchet_encrypt`.
     pub carrier_seq: u64,
+    /// Whether the carrier's payload has ever been ATTACHED to a wire message.
+    /// An API-staged carrier (`dh_ratchet_rekey`) is created with `sent=false`
+    /// so the very next `ratchet_encrypt` attaches it — a staged proposal must
+    /// never sit invisible while `should_rekey` is blocked by its own pending
+    /// proposal (audit P1-2). Restored carriers are always `sent=true` (a
+    /// persisted confirm-queue entry was attached before serialization).
+    pub sent: bool,
     /// Monotonic time the payload was attached. An entry older than
     /// `REKEY_RETRY_TTL` is re-sent (see encrypt.rs). NOT persisted (Instant
     /// is not serializable); the effective age is the MAX of this and the
@@ -176,8 +192,8 @@ impl ReplayWindow {
     /// oldest remaining generation. Replay detection only needs a bounded
     /// window around the current delivery position; the watermark + retained
     /// previous chain cover everything older.
-    pub(crate) fn record_delivered(&mut self, gen: u32, seq: u64) {
-        self.seen.insert((gen, seq));
+    pub(crate) fn record_delivered(&mut self, generation: u32, seq: u64) {
+        self.seen.insert((generation, seq));
         if self.seen.len() <= SEEN_SET_MAX {
             return;
         }
@@ -285,16 +301,28 @@ pub struct DoubleRatchetState {
     /// Cleared by take_pending_rekey_ack_seq().
     #[zeroize(skip)]
     pub pending_rekey_ack_seq: Option<u64>,
-    /// Whether this side initiated the session. Deterministic tie-break for
-    /// the two-sided rekey race: the initiator's proposal always wins, so the
-    /// responder cancels its own outgoing proposal when the initiator's is
-    /// received (see ratchet_decrypt_with_rekey in decrypt.rs).
+    /// Whether this side initiated the session. INFORMATIONAL ONLY (audit
+    /// P1-3): this field is persisted and surfaced for diagnostics, but it is
+    /// NO LONGER the two-sided rekey race tie-break. The deterministic
+    /// tie-break is the payload-anchored comparison in
+    /// [`DoubleRatchetState::resolve_rekey_race_and_ack`] (the lexicographic
+    /// ordering of the rekey x25519/mlkem public keys, both AEAD-bound into
+    /// the carrier) — the legacy initiator-wins parity heuristic was removed
+    /// by audit finding #3 because generation drift could flip parity
+    /// asymmetrically. Do NOT re-introduce an initiator bias into the race
+    /// resolution.
     pub is_initiator: bool,
     /// Cumulative number of sequence positions advanced by explicit resyncs
     /// (`resync_receiving_chain`) over this session's lifetime. Persisted in the
     /// snapshot and capped by `SYNC_MAX_CUMULATIVE` so a compromised peer cannot
     /// force unbounded forward jumps / KDF work (audit finding #4).
     pub resync_forward_total: u64,
+    /// Selected AEAD cipher (`AES-256-GCM` on hardware-AES CPUs, `ChaCha20-Poly1305` fallback).
+    #[zeroize(skip)]
+    pub aead_alg: crate::crypto::AeadAlgorithm,
+    /// Static per-pairing key dedicated to authenticating and E2E-encrypting
+    /// relayed streams independently of the advancing Double Ratchet chains.
+    pub relay_e2e_key: [u8; 32],
     /// Cache of the last-generated RekeyAck binary TLV, keyed by the carrier
     /// sequence it acknowledges (audit KYP-2026-02 #11). The poll layer uses a
     /// NON-CONSUMING peek so a lost poll response can retry the ack — but each
@@ -424,6 +452,10 @@ impl DoubleRatchetState {
         root_hk
             .expand(b"kyberpipe-root-key", &mut root_key)
             .map_err(|e| KyberError::CryptoError(e.to_string()))?;
+        let mut relay_e2e_key = [0u8; 32];
+        root_hk
+            .expand(b"kyberpipe-relay-e2e-key-v1", &mut relay_e2e_key)
+            .map_err(|e| KyberError::CryptoError(e.to_string()))?;
         // Phase 3: Derive chain keys from root key (not from the same KDF context as root)
         let (sending_ck, receiving_ck) = if is_initiator {
             derive_chain_keys_from_root(
@@ -469,6 +501,8 @@ impl DoubleRatchetState {
             pending_rekey_ack_seq: None,
             is_initiator,
             resync_forward_total: 0,
+            aead_alg: crate::crypto::preferred_aead_algorithm(),
+            relay_e2e_key,
             peeked_ack_cache: None,
         })
     }
@@ -497,7 +531,7 @@ impl DoubleRatchetState {
             .replay_window
             .seen
             .iter()
-            .filter(|(gen, _)| *gen == self.ratchet_generation)
+            .filter(|(generation, _)| *generation == self.ratchet_generation)
             .map(|(_, seq)| *seq)
             .max();
         let contiguous = self.recv.message_count.saturating_sub(1);
@@ -760,20 +794,53 @@ impl DoubleRatchetState {
         }
     }
 
-    /// Debug-only invariant check (audit #2): the confirm queue must be EMPTY
-    /// whenever no outgoing proposal is pending and hold AT MOST ONE carrier
-    /// for the single pending proposal. A multi-carrier queue is the stale-
-    /// carrier poison precondition (one entry survives the peer's ACK and is
-    /// re-sent with committed payload under the new generation).
-    pub(crate) fn assert_confirm_queue_invariant(&self) {
-        debug_assert!(
-            self.outgoing_proposal.is_pending() || self.rekey_pending_confirm_queue.is_empty(),
-            "confirm queue must be empty when no outgoing proposal is pending (audit #2)"
+    /// Invariant check (audit #2): the confirm queue must be EMPTY whenever no
+    /// outgoing proposal is pending and hold AT MOST ONE carrier for the
+    /// single pending proposal. A multi-carrier queue is the stale-carrier
+    /// poison precondition (one entry survives the peer's ACK and is re-sent
+    /// with committed payload under the new generation).
+    ///
+    /// AUDIT P1-3 (MEDIUM): this check was `debug_assert!`-only, so it
+    /// compiled out of release builds — the exact failure mode the audits kept
+    /// rediscovering (a second carrier pushed under some interleaving) was
+    /// undetectable in production. Both predicates are O(1); the check is now
+    /// release-ACTIVE: a violation self-heals by clearing the queue (the
+    /// committed/cancelled payload must never be re-sent), is recorded on the
+    /// flight recorder (when enabled) and bumps a global violation counter so
+    /// health/diagnostic tooling can observe it, and still asserts in debug
+    /// builds so the regression tests catch the bug at the source.
+    pub(crate) fn assert_confirm_queue_invariant(&mut self) {
+        let pending = self.outgoing_proposal.is_pending();
+        let queue_empty_ok = pending || self.rekey_pending_confirm_queue.is_empty();
+        let single_ok = self.rekey_pending_confirm_queue.len() <= 1;
+        if queue_empty_ok && single_ok {
+            return;
+        }
+        // Violation — self-heal by clearing the queue so no stale carrier can
+        // be re-sent with committed payload under a new generation. The check
+        // only ever runs at rest (post commit/cancel/encrypt), so clearing a
+        // violated queue cannot discard a live proposal the protocol still
+        // needs — a violated queue IS the bug.
+        let detail = if !queue_empty_ok {
+            "confirm queue non-empty while no outgoing proposal is pending"
+        } else {
+            "confirm queue holds more than one carrier for a single proposal"
+        };
+        // This is the stale-carrier-poison precondition (audit #2). Fail loudly
+        // in every build: record the violation on the flight recorder (enabled
+        // via the diagnostics toggle) and bump the process-wide counter so a
+        // release deployment can detect the class even with the recorder off.
+        crate::telemetry::GLOBAL_FLIGHT_RECORDER.record_event(
+            crate::telemetry::FlightEvent::ErrorTrace {
+                error_message: format!("rekey confirm-queue invariant violated: {detail}"),
+                stacktrace: String::new(),
+            },
         );
-        debug_assert!(
-            self.rekey_pending_confirm_queue.len() <= 1,
-            "confirm queue must hold at most one carrier per pending proposal (audit #2)"
-        );
+        REKEY_QUEUE_INVARIANT_VIOLATIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.rekey_pending_confirm_queue.clear();
+        // Debug builds still assert so the property tests fail at the exact
+        // offending transition instead of silently self-healing.
+        debug_assert!(false, "rekey confirm-queue invariant violated: {detail}");
     }
 
     pub fn generate_rekey_ack(&mut self, seq: u64) -> Result<RatchetEncryptedMessage, KyberError> {

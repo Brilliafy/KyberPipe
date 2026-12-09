@@ -1,9 +1,10 @@
 use crate::error::KyberError;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{LazyLock, Mutex};
+use zeroize::Zeroizing;
 
 pub(crate) struct SessionKey {
-    key: [u8; 32],
+    key: crate::crypto::LockedKey<32>,
 }
 
 impl Drop for SessionKey {
@@ -53,13 +54,12 @@ impl SessionRegistry {
 
     fn evict_lru(&mut self) {
         // Skip pinned handles — only churny TRANSIENT handles are evictable
-        // (audit finding #23).
-        while let Some(oldest) = self.lru.pop_front() {
-            if !self.pinned.contains(&oldest) {
-                self.keys.remove(&oldest);
-                self.fingerprints.remove(&oldest);
-                return;
-            }
+        // (audit finding #23). Pinned handles must remain in the LRU queue.
+        if let Some(pos) = self.lru.iter().position(|h| !self.pinned.contains(h))
+            && let Some(oldest) = self.lru.remove(pos)
+        {
+            self.keys.remove(&oldest);
+            self.fingerprints.remove(&oldest);
         }
     }
 
@@ -93,10 +93,13 @@ pub fn session_key_create(key_bytes: Vec<u8>) -> Result<u64, KyberError> {
             got: key_bytes.len() as u64,
         });
     }
-    let mut arr = [0u8; 32];
+    let key_bytes = Zeroizing::new(key_bytes);
+    let mut arr = Zeroizing::new([0u8; 32]);
     arr.copy_from_slice(&key_bytes);
 
-    let mut key = std::sync::Arc::new(SessionKey { key: arr });
+    let mut key = std::sync::Arc::new(SessionKey {
+        key: crate::crypto::LockedKey::new(*arr),
+    });
     let fp = key_fingerprint(&key.key);
 
     let mut reg = SESSION_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
@@ -207,8 +210,9 @@ pub fn session_key_encrypt(handle: u64, data: &[u8]) -> Result<(Vec<u8>, Vec<u8>
         .ok_or_else(|| KyberError::CryptoError(format!("Invalid session key handle {handle}")))?;
 
     let mut nonce = [0u8; 12];
-    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut nonce);
-    let ciphertext = crate::crypto::encrypt_chacha20(&key.key, &nonce, data, &[])?;
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut nonce)
+        .map_err(|_| KyberError::CryptoError("CSPRNG failure".into()))?;
+    let ciphertext = crate::crypto::encrypt_adaptive(&key.key, &nonce, data, &[])?;
     Ok((nonce.to_vec(), ciphertext))
 }
 
@@ -233,7 +237,7 @@ pub fn session_key_decrypt(
     }
     let mut nonce_arr = [0u8; 12];
     nonce_arr.copy_from_slice(nonce);
-    crate::crypto::decrypt_chacha20(&key.key, &nonce_arr, ciphertext, &[])
+    crate::crypto::decrypt_adaptive(&key.key, &nonce_arr, ciphertext, &[])
 }
 
 /// Get a truncated, salted HMAC fingerprint for a session key handle (for logging/identification).
@@ -241,11 +245,11 @@ pub fn session_key_decrypt(
 pub fn session_key_hash(handle: u64) -> Result<String, KyberError> {
     let key = session_key_get(handle)
         .ok_or_else(|| KyberError::CryptoError(format!("Invalid session key handle {handle}")))?;
-    use hmac::{Hmac, Mac};
+    use hkdf::hmac::{Hmac, KeyInit, Mac};
     use sha2::Sha256;
     type HmacSha256 = Hmac<Sha256>;
     let mut mac = HmacSha256::new_from_slice(b"kyberpipe-session-id").unwrap();
-    mac.update(&key.key);
+    mac.update(key.key.as_bytes());
     let result = mac.finalize().into_bytes();
     // Truncate to 8 bytes (16 hex chars) — enough for identification, not enough for attacks
     Ok(hex::encode(&result[..8]))
@@ -327,6 +331,29 @@ mod tests {
             session_key_destroy(h);
         }
         for h in extra {
+            session_key_destroy(h);
+        }
+    }
+
+    /// Regression: pinned handles must not be evicted and must remain tracked in LRU queue.
+    #[test]
+    fn test_pinned_handle_preserved_in_lru_and_not_evicted() {
+        let pinned_h = session_key_create(test_key(700)).unwrap();
+        assert!(session_key_pin(pinned_h));
+
+        let mut transient = Vec::new();
+        for i in 701..(701 + MAX_SESSION_KEYS as u16 + 10) {
+            transient.push(session_key_create(test_key(i)).unwrap());
+        }
+
+        assert!(session_key_get(pinned_h).is_some());
+        let reg = SESSION_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(reg.lru.iter().any(|&x| x == pinned_h));
+        assert!(reg.pinned.contains(&pinned_h));
+        drop(reg);
+
+        session_key_destroy(pinned_h);
+        for h in transient {
             session_key_destroy(h);
         }
     }

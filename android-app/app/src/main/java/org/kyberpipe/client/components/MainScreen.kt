@@ -3,6 +3,8 @@ package org.kyberpipe.client.components
 import android.content.Context
 import android.os.Build
 import android.widget.Toast
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.EaseInOutQuart
 import androidx.compose.animation.core.tween
@@ -14,9 +16,12 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.*
@@ -34,7 +39,6 @@ import org.kyberpipe.client.state.rememberPairingState
 import org.kyberpipe.client.utils.PermissionHelper
 import org.kyberpipe.client.utils.SettingsManager
 import org.kyberpipe.client.utils.bindToWifiNetwork
-import org.kyberpipe.client.utils.onFirewallDropDetected
 import uniffi.core_crypto.*
 import org.json.JSONObject
 
@@ -150,31 +154,16 @@ fun MainScreen(
     LaunchedEffect(Unit) {
         val connectivityManager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
         bindToWifiNetwork(connectivityManager)
-        onFirewallDropDetected = {
-            addLog("[Network] Firewall drop detected — desktop firewall blocking port 9876")
-            connection.onPollUpdate(
-                KyberPipePollEngine.PollUpdate(
-                    connected = false,
-                    status = "DISCONNECTED (Firewall blocked)",
-                    method = "None",
-                    color = "yellow",
-                    isPaired = settings.isPaired,
-                    remoteClipboard = null,
-                    pendingMediaAction = null,
-                    pairingConfirmed = false,
-                )
-            )
-        }
     }
 
-    // mDNS/LAN Beacon Listener (unauthenticated hints only — audit #3).
-    LaunchedEffect(Unit) {
-        connection.beaconListener.start { host ->
-            connection.onBeaconDiscovered(host)
-        }
-    }
-    DisposableEffect(Unit) {
-        onDispose { connection.beaconListener.stop() }
+    // Auto failover & mesh re-evaluation whenever pairing or mesh privacy settings change.
+    LaunchedEffect(
+        settings.isPaired,
+        settings.directP2pEnabled,
+        settings.torShieldEnabled,
+        settings.alwaysOnLowLatency
+    ) {
+        connection.evaluateConnection()
     }
 
     // Load initial deep link config (requires user confirmation — audit #22).
@@ -218,10 +207,7 @@ fun MainScreen(
         notification.startAutoSync(coroutineScope, settings.purgeDays)
     }
 
-    // Auto failover Connection evaluation.
-    LaunchedEffect(connection.lanActive, settings.isPaired) {
-        connection.evaluateConnection()
-    }
+    // (Connection re-evaluation triggered above via pairing/privacy state.)
 
     // ── Single poll loop (audit findings #8/#15/#29) ────────────────────────
     // The poll loop lives in ONE place: KyberPipePollEngine. The foreground
@@ -285,10 +271,6 @@ fun MainScreen(
                             onNavigateToClipboard = { currentTab = TabItem.CLIPBOARD },
                             onNavigateToNotifications = { currentTab = TabItem.NOTIFICATIONS },
                             onNavigateToSettings = { currentTab = TabItem.SETTINGS },
-                            onPairMockDevice = { nodeName ->
-                                pairing.tempPcName = nodeName
-                                pairing.showFirstConnectModal = true
-                            },
                             pairingConfigInput = pairing.pairingConfigInput,
                             onPairingConfigChange = { pairing.pairingConfigInput = it },
                             onTriggerHandshake = { pairing.handlePairingHandshake(coroutineScope) }
@@ -330,10 +312,18 @@ fun MainScreen(
                             onTriggerHandshake = { pairing.handlePairingHandshake(coroutineScope) },
                             onAvatarPickerClick = onAvatarPickerClick,
                             onSaveSettings = { onThemeChanged(settings.themeMode, settings.amoledMode) },
-                            lanActive = connection.lanActive,
-                            wireguardActive = connection.wireguardActive,
-                            onLanToggled = { connection.lanActive = it },
-                            onWireguardToggled = { connection.wireguardActive = it },
+                            meshEndpointId = connection.meshEndpointId,
+                            activePathDescription = connection.activePathDescription,
+                            onApplyMeshSettings = {
+                                coroutineScope.launch(Dispatchers.IO) {
+                                    try {
+                                        org.kyberpipe.client.PairingManager.ensureMeshConfigured(context, forceReconfigure = true)
+                                        connection.evaluateConnection()
+                                    } catch (e: Exception) {
+                                        addLog("[Mesh] Settings apply failed: ${e.message}")
+                                    }
+                                }
+                            },
                             localLogs = localLogs,
                             onCopyStacktrace = {
                                 val crashLog = activity.getLatestCrashLog()
@@ -391,4 +381,32 @@ fun MainScreen(
 
     // Pairing feature modals (deep-link confirm + SAS first-connect).
     PairingModals(pairing, initialPairingConfig, onClearInitialPairingConfig)
+
+    // AUDIT P4-1(b) (MEDIUM): phone-side consent for remote media actions.
+    // The desktop's `pending_media_action` used to be fired automatically on
+    // the next poll — a compromised desktop renderer could trigger "Reply" /
+    // "Send" / "Approve" actions of foreign media apps on the phone with zero
+    // phone-side consent. Now the request is surfaced as a confirmation dialog
+    // and the foreign PendingIntent is fired only on explicit user approval.
+    val pendingMedia = media.pendingTrigger
+    if (pendingMedia != null) {
+        AlertDialog(
+            onDismissRequest = { media.dismissPending() },
+            title = { Text("Trigger media action?") },
+            text = {
+                Text(
+                    "The desktop wants to fire \"${pendingMedia.actionTitle}\" " +
+                        "on ${pendingMedia.packageName}.\n\n" +
+                        "This controls the media app on this phone. Allow only " +
+                        "if you initiated this from the desktop."
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { media.confirmPending() }) { Text("Allow") }
+            },
+            dismissButton = {
+                TextButton(onClick = { media.dismissPending() }) { Text("Deny") }
+            },
+        )
+    }
 }

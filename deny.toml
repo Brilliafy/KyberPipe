@@ -1,0 +1,33 @@
+# cargo-deny policy for KyberPipe (automated supply-chain & advisory gates)
+[graph]
+all-features = true
+
+[advisories]
+ignore = [
+    # Upstream-pinned in arti-client 0.49.0 (reviewed 2026-12-09; not directly invoked)
+    "RUSTSEC-2023-0071",
+    "RUSTSEC-2026-0387",
+    # Transitive unmaintained ecosystem crates (not directly chosen by KyberPipe)
+    "RUSTSEC-2026-0374", # basic-toml (unmaintained)
+    "RUSTSEC-2025-0141", # bincode (unmaintained)
+    "RUSTSEC-2026-0543", # chrono (unmaintained)
+    "RUSTSEC-2026-0542", # humantime (unmaintained)
+    "RUSTSEC-2024-0436", # paste (unmaintained)
+    "RUSTSEC-2026-0371", # zbus_names (unmaintained)
+    "RUSTSEC-2026-0370", # zvariant (unmaintained)
+    "RUSTSEC-2026-0372", # zvariant_derive (unmaintained)
+]
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+deny = [
+    { name = "wasmtime", reason = "Removed dead Wasmtime engine; unused attack surface" },
+    { name = "wat", reason = "Removed unused Wasmtime dev dependency" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

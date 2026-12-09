@@ -1,4 +1,5 @@
 mod clipboard;
+mod file;
 mod media;
 mod pairing;
 /// AUDIT #20 (structural decomposition): the former `handlers/pairing.rs`
@@ -14,11 +15,15 @@ mod unpair;
 mod wire_format_tests;
 
 pub(crate) use clipboard::handle_clipboard;
+pub(crate) use file::handle_file;
 pub(crate) use media::handle_media;
-pub(crate) use pairing::{handle_pairing, DESKTOP_SESSION_KEY_HANDLE};
-pub(crate) use poll::handle_poll;
+pub(crate) use pairing::{DESKTOP_SESSION_KEY_HANDLE, handle_pairing};
 #[cfg(test)]
 pub(crate) use poll::FORCE_EMPTY_CLIPBOARD;
+pub(crate) use poll::{
+    clear_all_last_persisted_state, clear_last_persisted_state_for_peer, handle_poll,
+    handle_relayed_poll,
+};
 pub(crate) use sms::handle_sms;
 pub(crate) use unpair::handle_unpair;
 
@@ -33,20 +38,34 @@ pub(crate) static IS_SESSION_KEY_AUTHENTICATED: std::sync::atomic::AtomicBool =
 /// TLV shape decrypts to `None` — the legacy session-key hex format
 /// (`encrypted.nonce_hex` / `encrypted.ciphertext_hex`) is a protocol violation
 /// and is NOT accepted anywhere.
-pub(crate) fn decrypt_json_payload(body: &[u8], peer_id: &str) -> Option<String> {
-    let body_str = String::from_utf8_lossy(body);
-    let json = serde_json::from_str::<serde_json::Value>(&body_str).ok()?;
+#[derive(serde::Deserialize)]
+struct RatchetTlvEnvelope {
+    tlv_b64: String,
+}
 
-    if !peer_id.is_empty() {
-        if let Some(enc) = json.get("encrypted_ratchet") {
-            let tlv_b64 = enc.get("tlv_b64").and_then(|v| v.as_str())?;
-            let bin =
-                base64::Engine::decode(&base64::engine::general_purpose::STANDARD, tlv_b64).ok()?;
-            match core_crypto::ratchet_decrypt_message_binary(peer_id.to_string(), bin) {
-                Ok(pt) => return String::from_utf8(pt).ok(),
-                Err(e) => {
-                    tracing::warn!("[Wire] Ratchet binary decrypt failed for {peer_id}: {e}")
-                }
+#[derive(serde::Deserialize)]
+struct EncryptedRatchetBody {
+    encrypted_ratchet: Option<RatchetTlvEnvelope>,
+}
+
+pub(crate) fn decrypt_json_payload(body: &[u8], peer_id: &str) -> Option<String> {
+    if peer_id.is_empty() {
+        return None;
+    }
+    let json = crate::bounded_json::parse_bounded_json::<EncryptedRatchetBody>(
+        body,
+        crate::bounded_json::DEFAULT_MAX_JSON_BYTES,
+        crate::bounded_json::DEFAULT_MAX_JSON_DEPTH,
+    )
+    .ok()?;
+
+    if let Some(enc) = json.encrypted_ratchet {
+        let bin = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &enc.tlv_b64)
+            .ok()?;
+        match core_crypto::ratchet_decrypt_message_binary(peer_id.to_string(), bin) {
+            Ok(pt) => return String::from_utf8(pt).ok(),
+            Err(e) => {
+                tracing::warn!("[Wire] Ratchet binary decrypt failed for {peer_id}: {e}")
             }
         }
     }

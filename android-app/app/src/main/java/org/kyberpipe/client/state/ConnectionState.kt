@@ -12,28 +12,20 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import org.kyberpipe.client.service.BeaconHost
+import org.kyberpipe.client.PairingManager
 import org.kyberpipe.client.service.KyberPipePollEngine
-import org.kyberpipe.client.service.MdnsBeaconListener
 import org.kyberpipe.client.utils.SettingsManager
 
 /**
  * `useConnectionState` — the connection feature state (audit #8 follow-up,
  * structural decomposition). Owns the connectivity state machine (status /
- * method / color), the beacon listener, the ambient light sensor, and the
+ * method / color), iroh mesh path diagnostics, the ambient light sensor, and the
  * POLL slice that mirrors connection status AND the explicit-unpair signal.
  *
  * AUDIT #1 follow-up: the DISCONNECTED emissions from the engine carry the
  * persisted `isPaired` (never a derived false), and `destroyPairingHandles`
  * runs ONLY when the desktop explicitly reported `is_paired: false`
- * (`update.unpairSignal`) — never on a transient connectivity failure. The
- * teardown calls back into [PairingState.clearPairingHandles] so the keypair /
- * KEM handles are released exactly once, on that single signal.
- *
- * Wi-Fi Direct (P2P) support was REMOVED (audit finding #1): the group was
- * never actually WPA2-secured and the Android join path was a dead stub, so
- * the WifiDirectManager, its `onWifiDirectStateChange` callback and the
- * `p2pIp` source are gone.
+ * (`update.unpairSignal`) — never on a transient connectivity failure.
  */
 class ConnectionState(
     private val settings: SettingsManager,
@@ -41,9 +33,6 @@ class ConnectionState(
     private val addLog: (String) -> Unit,
     private val coroutineScope: CoroutineScope,
     private val onExplicitUnpair: () -> Unit,
-    /// Created in `rememberConnectionState` (remember is composable-only);
-    /// the holder owns their lifecycle through the router's DisposableEffect.
-    val beaconListener: MdnsBeaconListener,
 ) {
     var connectionStatus by mutableStateOf("DISCONNECTED")
     var connectionMethod by mutableStateOf("None")
@@ -51,9 +40,9 @@ class ConnectionState(
     var attemptCount by mutableStateOf(0)
     var ambientLux by mutableStateOf(250.0f)
 
-    var lanActive by mutableStateOf(false)
-    var wireguardActive by mutableStateOf(true)
-    var resolvedPublicIp by mutableStateOf("Not Queried")
+    var meshEndpointId by mutableStateOf(settings.meshEndpointId)
+    var activePathDescription by mutableStateOf("Idle")
+    var torShieldActive by mutableStateOf(false)
 
     val evaluateConnection: () -> Unit = {
         coroutineScope.launch {
@@ -61,46 +50,65 @@ class ConnectionState(
                 connectionStatus = "DISCONNECTED (No paired device)"
                 connectionMethod = "None"
                 connectionColor = Color.Red
-                addLog("[Network] Idle: Waiting for pairing credentials")
+                activePathDescription = "Unpaired"
+                addLog("[Mesh] Idle: Waiting for pairing credentials")
                 return@launch
             }
 
-            val hostToTry = settings.pairedHostIp.takeIf { it.isNotEmpty() }
-            if (hostToTry == null) {
-                connectionStatus = "DISCONNECTED (No host IP)"
+            val endpointId = settings.pairedEndpointId.takeIf { it.isNotEmpty() }
+            if (endpointId == null) {
+                connectionStatus = "DISCONNECTED (No EndpointId)"
                 connectionMethod = "None"
                 connectionColor = Color.Red
-                addLog("[Network] No host IP available")
+                activePathDescription = "Missing peer EndpointId"
+                addLog("[Mesh] No paired EndpointId available")
                 return@launch
             }
 
             connectionStatus = "CONNECTING..."
             connectionColor = Color.Yellow
-            addLog("[Network] Testing connection to $hostToTry:9876")
+            addLog("[Mesh] Connecting to peer ${endpointId.take(16)}...")
 
-            val reachable = withContext(Dispatchers.Default) {
+            val pairResult = withContext(Dispatchers.Default) {
                 try {
-                    try {
-                        uniffi.core_crypto.quicConnect(hostToTry, 9876.toUShort(), settings.serverCertPin)
-                    } catch (_: Exception) {}
-                    val result = uniffi.core_crypto.quicSendAndRecv(0x04.toUByte(), "")
-                    result.isNotEmpty()
-                } catch (_: Exception) {
-                    false
+                    meshEndpointId = PairingManager.ensureMeshConfigured(context)
+                    val ok = PairingManager.connectMeshPeer(
+                        endpointId = endpointId,
+                        relayUrl = settings.pairedRelayUrl.ifEmpty { null },
+                        directAddrs = emptyList(),
+                        context = context,
+                    )
+                    if (!ok) {
+                        Triple(false, "None", "Relay/direct unreachable")
+                    } else {
+                        val info = uniffi.core_crypto.meshConnectionInfo(endpointId)
+                        torShieldActive = info.torShieldActive
+                        val methodLabel = when {
+                            info.torShieldActive -> "Tor + Relay"
+                            info.isDirectIp -> "Direct QUIC"
+                            info.isRelay -> "Encrypted Relay"
+                            else -> "iroh Mesh"
+                        }
+                        Triple(true, methodLabel, info.activePathDescription)
+                    }
+                } catch (e: Exception) {
+                    Triple(false, "None", e.message ?: "Error")
                 }
             }
 
+            val (reachable, methodLabel, pathDesc) = pairResult
+            activePathDescription = pathDesc
             if (reachable) {
                 connectionStatus = "ACTIVE"
-                connectionMethod = "LAN"
+                connectionMethod = methodLabel
                 connectionColor = Color.Green
                 attemptCount = 0
-                addLog("[Network] Host reachable at $hostToTry:9876")
+                addLog("[Mesh] Connected via $methodLabel ($pathDesc)")
             } else {
                 connectionStatus = "DISCONNECTED (Unreachable)"
                 connectionMethod = "None"
                 connectionColor = Color.Red
-                addLog("[Network] Host $hostToTry:9876 not reachable")
+                addLog("[Mesh] Peer unreachable: $pathDesc")
             }
         }
     }
@@ -110,21 +118,6 @@ class ConnectionState(
         connectionStatus = status
         connectionMethod = method
         connectionColor = color
-    }
-
-    fun onBeaconDiscovered(host: BeaconHost) {
-        // AUDIT #3 + FINDING #5: discovery beacons are UNAUTHENTICATED hints.
-        // The ML-DSA signature proves only that the sender owns the key it
-        // EMBEDDED — any LAN host can mint its own keypair. The phone therefore
-        // NEVER auto-applies a beacon IP to the connection target: the legacy
-        // code wrote `pairedHostIp = host.localIp` when paired, so an attacker
-        // could inject its own IP and redirect every poll (persistent DoS plus
-        // a presence probe of the phone). The paired host IP is set ONLY from
-        // the QR config at pairing (PairingState.confirmSasAndCommit) and is
-        // never derived from an unverified hint. A beacon is surfaced as a
-        // diagnostic hint at most; the listener independently drops beacons
-        // whose embedded signing key is not the paired desktop's (finding #5).
-        addLog("[mDNS] Discovered UNVERIFIED host @ ${host.localIp} (hint only — never applied)")
     }
 
     /**
@@ -173,11 +166,9 @@ fun rememberConnectionState(
     onExplicitUnpair: () -> Unit,
 ): ConnectionState {
     val scope = rememberCoroutineScope()
-    val beaconListener = remember(context) { MdnsBeaconListener(scope, context.applicationContext) }
     return remember(settings, context) {
         ConnectionState(
             settings, context, addLog, scope, onExplicitUnpair,
-            beaconListener,
         )
     }
 }

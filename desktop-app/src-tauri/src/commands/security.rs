@@ -40,8 +40,9 @@ const ALLOWED_TOKEN_ACTIONS: &[&str] = &[
     "trigger_panic_self_destruct",
     "grant_file_access",
     "open_local_file",
+    "send_file_to_phone",
     "request_firewall_open",
-    "create_tor_onion",
+    "set_tor_shield_enabled",
     "execute_boa_script",
     // Audit finding #3: actions consumed by real commands but absent from the
     // old allowlist — each is a genuinely privileged operation that warrants a
@@ -59,6 +60,12 @@ const ALLOWED_TOKEN_ACTIONS: &[&str] = &[
     "generate_shamir_recovery_shares",
     "reconstruct_key_from_shamir_shares",
     "bind_pkcs11_yubikey_hardware_token",
+    // AUDIT P4-1(c)/P5-2: trigger_desktop_media_action drives a REMOTE side
+    // effect on the phone (fires a foreign PendingIntent) — reclassified
+    // Tier-1 → Tier-2, token-gated like every other remote-action command.
+    "trigger_desktop_media_action",
+    "confirm_pairing_sas",
+    "save_network_settings",
 ];
 
 /// Every action string consumed by a token-gated command. Kept as a single
@@ -73,8 +80,9 @@ pub(crate) const CONSUMED_TOKEN_ACTIONS: &[&str] = &[
     "trigger_panic_self_destruct",
     "grant_file_access",
     "open_local_file",
+    "send_file_to_phone",
     "request_firewall_open",
-    "create_tor_onion",
+    "set_tor_shield_enabled",
     "execute_boa_script",
     "execute_fallback_script",
     "read_real_clipboard",
@@ -89,6 +97,10 @@ pub(crate) const CONSUMED_TOKEN_ACTIONS: &[&str] = &[
     "generate_shamir_recovery_shares",
     "reconstruct_key_from_shamir_shares",
     "bind_pkcs11_yubikey_hardware_token",
+    // AUDIT P4-1(c)/P5-2: mirror of the allowlist entry above.
+    "trigger_desktop_media_action",
+    "confirm_pairing_sas",
+    "save_network_settings",
 ];
 
 /// TEST-ONLY hermetic override: auto-confirm the native gesture dialog so
@@ -139,15 +151,21 @@ pub async fn request_privilege_token(action: String) -> Result<String, String> {
         ));
     }
     let mut token_bytes = [0u8; 16];
-    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut token_bytes);
+    rand::fill(&mut token_bytes);
     let token = hex::encode(token_bytes);
     let mut guard = PRIVILEGE_TOKENS.lock().unwrap_or_else(|e| e.into_inner());
     guard.retain(|(_, _, at)| at.elapsed() < TOKEN_TTL);
     // AUDIT #15: cap the number of concurrently-outstanding tokens per action
     // so a compromised renderer cannot mint an unbounded pool to spray across
     // retries after a single user approval.
+    let max_outstanding = match action.as_str() {
+        "trigger_panic_self_destruct"
+        | "reconstruct_key_from_shamir_shares"
+        | "bind_pkcs11_yubikey_hardware_token" => 1,
+        _ => TOKEN_MAX_OUTSTANDING_PER_ACTION,
+    };
     let outstanding = guard.iter().filter(|(a, _, _)| a == &action).count();
-    if outstanding >= TOKEN_MAX_OUTSTANDING_PER_ACTION {
+    if outstanding >= max_outstanding {
         return Err(format!(
             "Too many outstanding tokens for '{action}' ({outstanding}) — reuse or wait for expiry (audit #15)"
         ));
@@ -163,7 +181,7 @@ pub async fn request_privilege_token(action: String) -> Result<String, String> {
 async fn native_gesture_confirmed(action: &str) -> bool {
     matches!(
         rfd::AsyncMessageDialog::new()
-            .set_title("KyberPipe — confirm privileged action")
+            .set_title("KyberPipe: confirm privileged action")
             .set_description(format!(
                 "A privileged action is about to run in KyberPipe:\n\n    {action}\n\nClick Yes only if you initiated this."
             ))
@@ -174,11 +192,25 @@ async fn native_gesture_confirmed(action: &str) -> bool {
     )
 }
 
+fn constant_time_str_eq(a: &str, b: &str) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut acc = 0u8;
+    for (x, y) in a.bytes().zip(b.bytes()) {
+        acc |= x ^ y;
+    }
+    acc == 0
+}
+
 /// Consume a token. Returns true exactly once per issued token.
 pub(crate) fn consume_privilege_token(action: &str, token: &str) -> bool {
     let mut guard = PRIVILEGE_TOKENS.lock().unwrap_or_else(|e| e.into_inner());
     guard.retain(|(_, _, at)| at.elapsed() < TOKEN_TTL);
-    if let Some(pos) = guard.iter().position(|(a, t, _)| a == action && t == token) {
+    if let Some(pos) = guard
+        .iter()
+        .position(|(a, t, _)| a == action && constant_time_str_eq(t, token))
+    {
         guard.remove(pos);
         true
     } else {
@@ -355,6 +387,7 @@ pub fn trigger_panic_self_destruct(
         settings.is_paired = false;
         settings.paired_device_name = None;
         settings.paired_device_picture = None;
+        settings.tor_shield_enabled = false;
     }
     // AUDIT F1: clear the persisted pairing identity so a later boot cannot
     // rebuild a stale mTLS allowlist / peer map after self-destruct.
@@ -362,6 +395,7 @@ pub fn trigger_panic_self_destruct(
     // AUDIT F16: tear down any running tor daemon so no onion service with a
     // QR-embedded client-auth credential survives a self-destruct.
     state.stop_tor();
+    crate::commands::stop_mdns_internal(&state);
     state.save_settings();
 
     // Wipe OS keyring entries — the SHARED routine (AUDIT F12) so the unpair
@@ -376,8 +410,8 @@ pub fn trigger_panic_self_destruct(
     // key, the persisted pairing keypair, and the Tor onion key are long-term
     // identities that must not survive either.)
     crate::ratchet_store::wipe_keyring_entries();
-    // Invalidate the in-memory trusted pin too.
-    core_crypto::network::tls_config::store_tofu_cert_hash(String::new());
+    // Invalidate all in-memory allowed peer EndpointIds too.
+    core_crypto::quic_app::clear_allowed_peer_ids();
 
     // Destroy the desktop session key handle AND every other live handle — the
     // old path only destroyed DESKTOP_SESSION_KEY_HANDLE, leaving the key bytes
@@ -454,7 +488,8 @@ mod token_allowlist_tests {
         allowed.sort_unstable();
         consumed.sort_unstable();
         assert_eq!(
-            allowed, consumed,
+            allowed,
+            consumed,
             "every consumed token action must be allowlisted and vice versa (audit finding #3)\n\n{}",
             {
                 let a: std::collections::HashSet<&str> =
@@ -474,5 +509,20 @@ mod token_allowlist_tests {
         for action in ALLOWED_TOKEN_ACTIONS {
             assert!(!action.is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn critical_destructive_actions_cap_outstanding_tokens_at_one() {
+        AUTO_CONFIRM_GESTURE.store(true, std::sync::atomic::Ordering::Release);
+        let t1 = request_privilege_token("trigger_panic_self_destruct".to_string())
+            .await
+            .expect("first panic token must succeed");
+        let second = request_privilege_token("trigger_panic_self_destruct".to_string()).await;
+        assert!(
+            second.is_err(),
+            "second unconsumed panic token must be refused"
+        );
+        assert!(consume_privilege_token("trigger_panic_self_destruct", &t1));
+        AUTO_CONFIRM_GESTURE.store(false, std::sync::atomic::Ordering::Release);
     }
 }

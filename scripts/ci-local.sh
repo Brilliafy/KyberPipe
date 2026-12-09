@@ -62,7 +62,21 @@ fi
 (
   cd android-app
   chmod +x gradlew
-  ./gradlew lintDebug testDebugUnitTest --build-cache --configuration-cache --parallel
+  # Auto-detect Java 17+ JDK if current JAVA_HOME is missing or < 17
+  CURRENT_JAVA_VER=$(java -version 2>&1 | head -n 1 || true)
+  if [[ ! "$CURRENT_JAVA_VER" =~ \"(1[7-9]|[2-9][0-9]) ]]; then
+    for candidate in \
+      "/home/Aelfwif/.sdkman/candidates/java/21.0.12-tem" \
+      "/usr/lib/jvm/java-21-openjdk" \
+      "/home/Aelfwif/.sdkman/candidates/java/17.0.12-graal"; do
+      if [ -d "$candidate" ] && [ -x "$candidate/bin/java" ]; then
+        export JAVA_HOME="$candidate"
+        export PATH="$candidate/bin:$PATH"
+        break
+      fi
+    done
+  fi
+  ./gradlew lintDebug testDebugUnitTest --build-cache --no-configuration-cache --parallel
 )
 echo -e "${GREEN}✓ Android lint and unit tests passed.${NC}"
 

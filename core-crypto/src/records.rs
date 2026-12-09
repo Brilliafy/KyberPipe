@@ -96,14 +96,18 @@ pub struct PqKemHandleResponse {
     pub ciphertext: Vec<u8>,
 }
 
-/// A generated per-install client identity certificate (audit finding #8).
-/// `cert_der`/`key_der` are DER-encoded; `sha256_hex` is the cert fingerprint
-/// the server pins during pairing.
-#[derive(uniffi::Record)]
-pub struct ClientIdentityCert {
-    pub cert_der: Vec<u8>,
-    pub key_der: Vec<u8>,
-    pub sha256_hex: String,
+/// Persistent `iroh` node cryptographic identity (`Ed25519` 32-byte seed -> `EndpointId`).
+#[derive(uniffi::Record, Clone)]
+pub struct MeshIdentity {
+    pub endpoint_id: String,
+    pub secret_key_hex: String,
+}
+
+/// Peer candidate discovered via hardened on-demand mDNS (`_kyberpipe._udp.local.`).
+#[derive(uniffi::Record, Clone)]
+pub struct DiscoveredLanPeer {
+    pub addr: String,
+    pub token: String,
 }
 
 #[derive(uniffi::Record)]
@@ -120,20 +124,23 @@ pub struct PathChallengeResult {
 
 #[derive(uniffi::Record, serde::Serialize, serde::Deserialize, Clone)]
 pub struct ConnectionInfo {
-    pub active_tier: u32,
+    pub is_direct_ip: bool,
+    pub is_relay: bool,
+    pub tor_shield_active: bool,
     pub active_path_description: String,
     pub latency_ms: f64,
-    pub public_endpoint: String,
+    pub endpoint_id: String,
+    pub relay_url: String,
 }
 
 #[derive(uniffi::Record, serde::Serialize, serde::Deserialize, Clone)]
 pub struct PairingConfig {
     pub host_identity_pk_hex: String,
+    pub host_x25519_pk_hex: String,
+    pub endpoint_id: String,
+    pub relay_url: String,
     pub local_ip: String,
-    pub wifi_direct_mac: String,
-    pub p2p_ip: String,
-    pub wireguard_pk_hex: String,
-    pub stun_endpoint: String,
+    pub direct_port: u16,
     pub pairing_nonce_hex: String,
 }
 

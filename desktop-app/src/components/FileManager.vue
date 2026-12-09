@@ -9,11 +9,12 @@ import {
   AlertCircle, 
   Folder, 
   FileText, 
-  Download,
   MoreVertical,
   Trash2,
   Edit3,
-  ExternalLink
+  ExternalLink,
+  Upload,
+  Send
 } from '@lucide/vue';
 
 const props = defineProps<{
@@ -68,8 +69,25 @@ const handleGrantAccess = async (isDesktop: boolean) => {
   }
 };
 
-const windowAlert = (msg: string) => {
-  window.alert(msg);
+const isSending = ref(false);
+
+const handleSendFile = async (path?: string) => {
+  if (isSending.value) return;
+  isSending.value = true;
+  try {
+    const token = await invoke<string>("request_privilege_token", {
+      action: "send_file_to_phone",
+    });
+    const msg = await invoke<string>("send_file_to_phone", { path: path || null, token });
+    alert(msg);
+  } catch (err: any) {
+    if (String(err).includes("canceled") || String(err).includes("cancelled")) {
+      return;
+    }
+    alert("Send file failed: " + err);
+  } finally {
+    isSending.value = false;
+  }
 };
 
 watch([activeSubTab, () => props.fileAccessGrantedDesktop, () => props.fileAccessGrantedPhone, () => props.isConnected], () => {
@@ -136,19 +154,30 @@ const formatSize = (bytes: number) => {
 
     <!-- Sub tabs for PC vs Phone -->
     <div class="tabs-header">
+      <div class="tabs-left">
+        <button 
+          class="tab-btn" 
+          :class="{ active: activeSubTab === 'pc' }" 
+          @click="activeSubTab = 'pc'"
+        >
+          <Monitor style="margin-right: 0.25rem;" :size="14" /> This PC Files
+        </button>
+        <button 
+          class="tab-btn" 
+          :class="{ active: activeSubTab === 'phone' }" 
+          @click="activeSubTab = 'phone'"
+        >
+          <Smartphone style="margin-right: 0.25rem;" :size="14" /> Android Phone Files
+        </button>
+      </div>
+
       <button 
-        class="tab-btn" 
-        :class="{ active: activeSubTab === 'pc' }" 
-        @click="activeSubTab = 'pc'"
+        class="btn btn-primary btn-sm send-btn" 
+        :disabled="isSending"
+        @click="handleSendFile()"
+        title="Send file from PC to Phone"
       >
-        <Monitor style="margin-right: 0.25rem;" :size="14" /> This PC Files
-      </button>
-      <button 
-        class="tab-btn" 
-        :class="{ active: activeSubTab === 'phone' }" 
-        @click="activeSubTab = 'phone'"
-      >
-        <Smartphone style="margin-right: 0.25rem;" :size="14" /> Android Phone Files
+        <Upload :size="14" style="margin-right: 0.35rem;" /> Send File to Phone...
       </button>
     </div>
 
@@ -232,9 +261,9 @@ const formatSize = (bytes: number) => {
                   </button>
                   <button 
                     class="menu-item" 
-                    @click="windowAlert('Initiating secure peer-to-peer download...'); openMenuFile = null"
+                    @click="handleSendFile(file.path); openMenuFile = null"
                   >
-                    <Download :size="12" /> Download
+                    <Send :size="12" /> Send to Phone
                   </button>
                   <button 
                     class="menu-item" 
@@ -266,10 +295,21 @@ const formatSize = (bytes: number) => {
 }
 .tabs-header {
   display: flex;
+  justify-content: space-between;
+  align-items: center;
   gap: 1rem;
   border-bottom: 1px solid var(--border-color);
   padding-bottom: 0.75rem;
   margin-bottom: 1.5rem;
+}
+.tabs-left {
+  display: flex;
+  gap: 0.75rem;
+}
+.send-btn {
+  display: inline-flex;
+  align-items: center;
+  font-weight: 600;
 }
 .tab-btn {
   background: transparent;

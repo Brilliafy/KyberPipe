@@ -11,7 +11,9 @@
          so NEARBY_WIFI_DEVICES / ACCESS_WIFI_STATE / CHANGE_WIFI_STATE /
          FOREGROUND_SERVICE_CONNECTED_DEVICE are no longer declared. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- Reboot recovery (audit finding #25): without a BOOT_COMPLETED path the
          service never restarted after a reboot until the app was opened, so a
@@ -41,6 +43,7 @@
         android:supportsRtl="true"
         android:theme="@android:style/Theme.Material.NoActionBar"
         android:usesCleartextTraffic="false"
+        android:networkSecurityConfig="@xml/network_security_config"
         android:pageSizeCompat="enabled">
 
 
@@ -74,11 +77,22 @@
                 <data android:host="brilliafy.github.io" />
                 <data android:pathPrefix="/kyberpipe/pair" />
             </intent-filter>
+            <!-- System Share Sheet Targets: Send to PC via KyberPipe -->
+            <intent-filter android:label="Send to PC (KyberPipe)">
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+            <intent-filter android:label="Send to PC (KyberPipe)">
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
         </activity>
 
         <service
             android:name=".service.PipeService"
-            android:foregroundServiceType="specialUse"
+            android:foregroundServiceType="dataSync"
             android:exported="false">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
@@ -134,6 +148,11 @@
                 <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
             </intent-filter>
         </receiver>
+
+        <service
+            android:name=".service.QrDecoderService"
+            android:exported="false"
+            android:isolatedProcess="true" />
 
     </application>
 

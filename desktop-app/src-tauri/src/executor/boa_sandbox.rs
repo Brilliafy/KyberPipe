@@ -1,5 +1,5 @@
 use super::ScriptExecutionResult;
-use boa_engine::{js_string, property::Attribute, Context, JsValue, Source};
+use boa_engine::{Context, JsValue, Source, js_string, property::Attribute};
 use std::cell::RefCell;
 use tracing::info;
 

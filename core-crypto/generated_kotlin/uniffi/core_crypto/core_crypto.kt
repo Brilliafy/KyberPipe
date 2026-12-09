@@ -58,7 +58,7 @@ open class RustBuffer : Structure() {
     companion object {
         internal fun alloc(size: ULong = 0UL) = uniffiRustCall() { status ->
             // Note: need to convert the size to a `Long` value to make this work with JVM.
-            UniffiLib.INSTANCE.ffi_core_crypto_rustbuffer_alloc(size.toLong(), status)
+            UniffiLib.ffi_core_crypto_rustbuffer_alloc(size.toLong(), status)
         }.also {
             if(it.data == null) {
                throw RuntimeException("RustBuffer.alloc() returned null data pointer (size=${size})")
@@ -74,49 +74,15 @@ open class RustBuffer : Structure() {
         }
 
         internal fun free(buf: RustBuffer.ByValue) = uniffiRustCall() { status ->
-            UniffiLib.INSTANCE.ffi_core_crypto_rustbuffer_free(buf, status)
+            UniffiLib.ffi_core_crypto_rustbuffer_free(buf, status)
         }
     }
 
     @Suppress("TooGenericExceptionThrown")
     fun asByteBuffer() =
-        this.data?.getByteBuffer(0, this.len.toLong())?.also {
+        this.data?.getByteBuffer(0, this.len)?.also {
             it.order(ByteOrder.BIG_ENDIAN)
         }
-}
-
-/**
- * The equivalent of the `*mut RustBuffer` type.
- * Required for callbacks taking in an out pointer.
- *
- * Size is the sum of all values in the struct.
- *
- * @suppress
- */
-class RustBufferByReference : ByReference(16) {
-    /**
-     * Set the pointed-to `RustBuffer` to the given value.
-     */
-    fun setValue(value: RustBuffer.ByValue) {
-        // NOTE: The offsets are as they are in the C-like struct.
-        val pointer = getPointer()
-        pointer.setLong(0, value.capacity)
-        pointer.setLong(8, value.len)
-        pointer.setPointer(16, value.data)
-    }
-
-    /**
-     * Get a `RustBuffer.ByValue` from this reference.
-     */
-    fun getValue(): RustBuffer.ByValue {
-        val pointer = getPointer()
-        val value = RustBuffer.ByValue()
-        value.writeField("capacity", pointer.getLong(0))
-        value.writeField("len", pointer.getLong(8))
-        value.writeField("data", pointer.getLong(16))
-
-        return value
-    }
 }
 
 // This is a helper for safely passing byte references into the rust code.
@@ -131,6 +97,53 @@ internal open class ForeignBytes : Structure() {
     @JvmField var data: Pointer? = null
 
     class ByValue : ForeignBytes(), Structure.ByValue
+}
+
+// Converter for `&[u8]` / `[ByRef] bytes` AND `&mut [u8]` / `[ByMutRef] bytes`
+// arguments.
+//
+// Both take the identical zero-copy path: a direct `ByteBuffer`'s native
+// address is handed to Rust as a borrow for the duration of the (synchronous)
+// call. For `&mut [u8]` arguments Rust may WRITE through this pointer, and the
+// writes land directly in the caller's `ByteBuffer` — there is no read-only
+// direct-buffer distinction at the JNA layer, so callers that pass a buffer
+// they expect to stay unmodified must not use a `&mut [u8]` function.
+//
+// Only `lower` is valid — zero-copy byte buffers only flow foreign -> Rust,
+// and only in argument position. `lift`, `read`, `write`, and
+// `allocationSize` have no sound implementation here and all panic at
+// runtime. The `FfiConverter` interface is implemented so that the
+// compiler enforces the full method set (rather than relying on eyeball).
+//
+// The provided `ByteBuffer` MUST be direct — only direct buffers have a
+// stable native address that JNA can expose via `getDirectBufferPointer`.
+// Rust borrows [position, limit); position and limit are not changed.
+// The returned `ForeignBytes.ByValue` is only valid for the duration of
+// the FFI call; the Rust side treats it as a borrow.
+internal object FfiConverterByRefBytes : FfiConverter<java.nio.ByteBuffer, ForeignBytes.ByValue> {
+    override fun lower(value: java.nio.ByteBuffer): ForeignBytes.ByValue {
+        require(value.isDirect) { "UniFFI zero-copy &[u8] requires a direct ByteBuffer. Use ByteBuffer.allocateDirect()." }
+        val remaining = value.remaining()
+        val fb = ForeignBytes.ByValue()
+        fb.len = remaining
+        // Zero-length direct buffers: skip getDirectBufferPointer (platform-variable behavior)
+        // and pass null. The Rust side treats (null, 0) as &[].
+        // getDirectBufferPointer ignores position(), so offset the pointer by it.
+        fb.data = if (remaining == 0) null else com.sun.jna.Native.getDirectBufferPointer(value)?.share(value.position().toLong())
+        return fb
+    }
+
+    override fun lift(value: ForeignBytes.ByValue): java.nio.ByteBuffer =
+        error("ByRef bytes cannot be lifted: zero-copy &[u8] only flows foreign->Rust")
+
+    override fun read(buf: java.nio.ByteBuffer): java.nio.ByteBuffer =
+        error("ByRef bytes cannot be read from a buffer: zero-copy &[u8] is only supported in argument position, not nested in records/options/etc.")
+
+    override fun write(value: java.nio.ByteBuffer, buf: java.nio.ByteBuffer): Unit =
+        error("ByRef bytes cannot be written to a buffer: zero-copy &[u8] is only supported in argument position, not nested in records/options/etc.")
+
+    override fun allocationSize(value: java.nio.ByteBuffer): ULong =
+        error("ByRef bytes have no RustBuffer allocation size: zero-copy &[u8] is only supported in argument position, not nested in records/options/etc.")
 }
 /**
  * The FfiConverter interface handles converter types to and from the FFI
@@ -258,23 +271,71 @@ interface UniffiRustCallStatusErrorHandler<E> {
     fun lift(error_buf: RustBuffer.ByValue): E;
 }
 
+/**
+ * Reusable native memory for the `RustCallStatus` out-parameter of Kotlin -> Rust calls.
+ *
+ * Every FFI function that can fail takes a pointer to a `RustCallStatus`, which Rust writes to
+ * only when the call fails. Passing a `UniffiRustCallStatus` JNA `Structure` for it means
+ * allocating the Structure (and its nested `RustBuffer` and native `Memory`) on every call, and
+ * JNA copying it to and from native memory by reflection before and after the call. That costs
+ * far more than the call itself. Instead, FFI functions take the status as a plain `Pointer` to
+ * this buffer, and a `Structure` is only built when Rust reports an error.
+ *
+ * Rust expects the caller to have set the status to success before the call, and leaves it alone
+ * when the call succeeds. One buffer per thread is enough, even when a call re-enters Rust from a
+ * callback interface on the same thread, as long as whoever reads a failure also resets the
+ * buffer (`takeFailure`). The buffer is then all zeros at every moment except between Rust
+ * writing a failure and the caller reading it, so an inner call's failure can't become the
+ * result of the call it's nested in, and a successful call reads the zeros Rust left untouched.
+ *
+ * Thread safety: each thread has its own buffer (a `ThreadLocal`), and Rust only writes to the
+ * status during the call, on the calling thread, so a buffer is never shared between threads.
+ *
+ * @suppress
+ */
+internal object UniffiRustCallStatusBuffer {
+    private val size: Int = UniffiRustCallStatus().size()
+
+    // Not `ThreadLocal.withInitial`, which needs Android API level 26.
+    private val buffer = object : ThreadLocal<com.sun.jna.Memory>() {
+        override fun initialValue() = com.sun.jna.Memory(size.toLong()).also { it.clear() }
+    }
+
+    // get() is nullable on some platforms (Android) and not on others (JDK).
+    // `!!` ensures it works in both environments.
+    // `get()` never returns a null value since we implement `initialValue()`.
+    fun get(): Pointer = buffer.get()!!
+
+    /** Copy a failed call's status out for the error handlers and reset the buffer to success. */
+    fun takeFailure(buffer: Pointer): UniffiRustCallStatus {
+        val status = UniffiRustCallStatus()
+        status.pointer.write(0, buffer.getByteArray(0, size), 0, size)
+        status.read()
+        buffer.setByte(0, UNIFFI_CALL_SUCCESS)
+        return status
+    }
+}
+
 // Helpers for calling Rust
 // In practice we usually need to be synchronized to call this safely, so it doesn't
 // synchronize itself
 
 // Call a rust function that returns a Result<>.  Pass in the Error class companion that corresponds to the Err
-private inline fun <U, E: kotlin.Exception> uniffiRustCallWithError(errorHandler: UniffiRustCallStatusErrorHandler<E>, callback: (UniffiRustCallStatus) -> U): U {
-    var status = UniffiRustCallStatus()
+//
+// `callback` receives a pointer to the `RustCallStatus` to pass to the FFI function.
+private inline fun <U, E: kotlin.Exception> uniffiRustCallWithError(errorHandler: UniffiRustCallStatusErrorHandler<E>, callback: (Pointer) -> U): U {
+    val status = UniffiRustCallStatusBuffer.get()
     val return_value = callback(status)
-    uniffiCheckCallStatus(errorHandler, status)
+    // `code` is the first field, a single byte.
+    if (status.getByte(0) != UNIFFI_CALL_SUCCESS) {
+        uniffiHandleCallError(errorHandler, UniffiRustCallStatusBuffer.takeFailure(status))
+    }
     return return_value
 }
 
-// Check UniffiRustCallStatus and throw an error if the call wasn't successful
-private fun<E: kotlin.Exception> uniffiCheckCallStatus(errorHandler: UniffiRustCallStatusErrorHandler<E>, status: UniffiRustCallStatus) {
-    if (status.isSuccess()) {
-        return
-    } else if (status.isError()) {
+// Throw the exception for a failed call's UniffiRustCallStatus
+private fun<E: kotlin.Exception> uniffiHandleCallError(errorHandler: UniffiRustCallStatusErrorHandler<E>, status: UniffiRustCallStatus): Nothing {
+    if (status.isError()) {
         throw errorHandler.lift(status.error_buf)
     } else if (status.isPanic()) {
         // when the rust code sees a panic, it tries to construct a rustbuffer
@@ -286,7 +347,7 @@ private fun<E: kotlin.Exception> uniffiCheckCallStatus(errorHandler: UniffiRustC
             throw InternalException("Rust panic")
         }
     } else {
-        throw InternalException("Unknown rust call status: $status.code")
+        throw InternalException("Unknown rust call status: ${status.code}")
     }
 }
 
@@ -303,7 +364,7 @@ object UniffiNullRustCallStatusErrorHandler: UniffiRustCallStatusErrorHandler<In
 }
 
 // Call a rust function that returns a plain value
-private inline fun <U> uniffiRustCall(callback: (UniffiRustCallStatus) -> U): U {
+private inline fun <U> uniffiRustCall(callback: (Pointer) -> U): U {
     return uniffiRustCallWithError(UniffiNullRustCallStatusErrorHandler, callback)
 }
 
@@ -314,9 +375,10 @@ internal inline fun<T> uniffiTraitInterfaceCall(
 ) {
     try {
         writeReturn(makeCall())
-    } catch(e: kotlin.Exception) {
+    } catch(e: kotlin.Throwable) {
+        val err = try { e.stackTraceToString() } catch(_: Throwable) { "" }
         callStatus.code = UNIFFI_CALL_UNEXPECTED_ERROR
-        callStatus.error_buf = FfiConverterString.lower(e.toString())
+        callStatus.error_buf = FfiConverterString.lower(err)
     }
 }
 
@@ -328,31 +390,44 @@ internal inline fun<T, reified E: Throwable> uniffiTraitInterfaceCallWithError(
 ) {
     try {
         writeReturn(makeCall())
-    } catch(e: kotlin.Exception) {
+    } catch(e: kotlin.Throwable) {
         if (e is E) {
             callStatus.code = UNIFFI_CALL_ERROR
             callStatus.error_buf = lowerError(e)
         } else {
+            val err = try { e.stackTraceToString() } catch(_: Throwable) { "" }
             callStatus.code = UNIFFI_CALL_UNEXPECTED_ERROR
-            callStatus.error_buf = FfiConverterString.lower(e.toString())
+            callStatus.error_buf = FfiConverterString.lower(err)
         }
     }
 }
+// Initial value and increment amount for handles. 
+// These ensure that Kotlin-generated handles always have the lowest bit set
+private const val UNIFFI_HANDLEMAP_INITIAL = 1.toLong()
+private const val UNIFFI_HANDLEMAP_DELTA = 2.toLong()
+
 // Map handles to objects
 //
 // This is used pass an opaque 64-bit handle representing a foreign object to the Rust code.
 internal class UniffiHandleMap<T: Any> {
     private val map = ConcurrentHashMap<Long, T>()
-    private val counter = java.util.concurrent.atomic.AtomicLong(0)
+    // Start 
+    private val counter = java.util.concurrent.atomic.AtomicLong(UNIFFI_HANDLEMAP_INITIAL)
 
     val size: Int
         get() = map.size
 
     // Insert a new object into the handle map and get a handle for it
     fun insert(obj: T): Long {
-        val handle = counter.getAndAdd(1)
+        val handle = counter.getAndAdd(UNIFFI_HANDLEMAP_DELTA)
         map.put(handle, obj)
         return handle
+    }
+
+    // Clone a handle, creating a new one
+    fun clone(handle: Long): Long {
+        val obj = map.get(handle) ?: throw InternalException("UniffiHandleMap.clone: Invalid handle")
+        return insert(obj)
     }
 
     // Get an object from the handle map
@@ -377,1249 +452,1082 @@ private fun findLibraryName(componentName: String): String {
     return "core_crypto"
 }
 
-private inline fun <reified Lib : Library> loadIndirect(
-    componentName: String
-): Lib {
-    return Native.load<Lib>(findLibraryName(componentName), Lib::class.java)
-}
-
 // Define FFI callback types
 internal interface UniffiRustFutureContinuationCallback : com.sun.jna.Callback {
     fun callback(`data`: Long,`pollResult`: Byte,)
 }
-internal interface UniffiForeignFutureFree : com.sun.jna.Callback {
+internal interface UniffiForeignFutureDroppedCallback : com.sun.jna.Callback {
     fun callback(`handle`: Long,)
 }
 internal interface UniffiCallbackInterfaceFree : com.sun.jna.Callback {
     fun callback(`handle`: Long,)
 }
+internal interface UniffiCallbackInterfaceClone : com.sun.jna.Callback {
+    fun callback(`handle`: Long,)
+    : Long
+}
 @Structure.FieldOrder("handle", "free")
-internal open class UniffiForeignFuture(
+internal open class UniffiForeignFutureDroppedCallbackStruct(
     @JvmField internal var `handle`: Long = 0.toLong(),
-    @JvmField internal var `free`: UniffiForeignFutureFree? = null,
+    @JvmField internal var `free`: UniffiForeignFutureDroppedCallback? = null,
 ) : Structure() {
     class UniffiByValue(
         `handle`: Long = 0.toLong(),
-        `free`: UniffiForeignFutureFree? = null,
-    ): UniffiForeignFuture(`handle`,`free`,), Structure.ByValue
+        `free`: UniffiForeignFutureDroppedCallback? = null,
+    ): UniffiForeignFutureDroppedCallbackStruct(`handle`,`free`,), Structure.ByValue
 
-   internal fun uniffiSetValue(other: UniffiForeignFuture) {
+   internal fun uniffiSetValue(other: UniffiForeignFutureDroppedCallbackStruct) {
         `handle` = other.`handle`
         `free` = other.`free`
     }
 
 }
 @Structure.FieldOrder("returnValue", "callStatus")
-internal open class UniffiForeignFutureStructU8(
+internal open class UniffiForeignFutureResultU8(
     @JvmField internal var `returnValue`: Byte = 0.toByte(),
     @JvmField internal var `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
 ) : Structure() {
     class UniffiByValue(
         `returnValue`: Byte = 0.toByte(),
         `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
-    ): UniffiForeignFutureStructU8(`returnValue`,`callStatus`,), Structure.ByValue
+    ): UniffiForeignFutureResultU8(`returnValue`,`callStatus`,), Structure.ByValue
 
-   internal fun uniffiSetValue(other: UniffiForeignFutureStructU8) {
+   internal fun uniffiSetValue(other: UniffiForeignFutureResultU8) {
         `returnValue` = other.`returnValue`
         `callStatus` = other.`callStatus`
     }
 
 }
 internal interface UniffiForeignFutureCompleteU8 : com.sun.jna.Callback {
-    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureStructU8.UniffiByValue,)
+    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureResultU8.UniffiByValue,)
 }
 @Structure.FieldOrder("returnValue", "callStatus")
-internal open class UniffiForeignFutureStructI8(
+internal open class UniffiForeignFutureResultI8(
     @JvmField internal var `returnValue`: Byte = 0.toByte(),
     @JvmField internal var `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
 ) : Structure() {
     class UniffiByValue(
         `returnValue`: Byte = 0.toByte(),
         `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
-    ): UniffiForeignFutureStructI8(`returnValue`,`callStatus`,), Structure.ByValue
+    ): UniffiForeignFutureResultI8(`returnValue`,`callStatus`,), Structure.ByValue
 
-   internal fun uniffiSetValue(other: UniffiForeignFutureStructI8) {
+   internal fun uniffiSetValue(other: UniffiForeignFutureResultI8) {
         `returnValue` = other.`returnValue`
         `callStatus` = other.`callStatus`
     }
 
 }
 internal interface UniffiForeignFutureCompleteI8 : com.sun.jna.Callback {
-    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureStructI8.UniffiByValue,)
+    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureResultI8.UniffiByValue,)
 }
 @Structure.FieldOrder("returnValue", "callStatus")
-internal open class UniffiForeignFutureStructU16(
+internal open class UniffiForeignFutureResultU16(
     @JvmField internal var `returnValue`: Short = 0.toShort(),
     @JvmField internal var `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
 ) : Structure() {
     class UniffiByValue(
         `returnValue`: Short = 0.toShort(),
         `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
-    ): UniffiForeignFutureStructU16(`returnValue`,`callStatus`,), Structure.ByValue
+    ): UniffiForeignFutureResultU16(`returnValue`,`callStatus`,), Structure.ByValue
 
-   internal fun uniffiSetValue(other: UniffiForeignFutureStructU16) {
+   internal fun uniffiSetValue(other: UniffiForeignFutureResultU16) {
         `returnValue` = other.`returnValue`
         `callStatus` = other.`callStatus`
     }
 
 }
 internal interface UniffiForeignFutureCompleteU16 : com.sun.jna.Callback {
-    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureStructU16.UniffiByValue,)
+    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureResultU16.UniffiByValue,)
 }
 @Structure.FieldOrder("returnValue", "callStatus")
-internal open class UniffiForeignFutureStructI16(
+internal open class UniffiForeignFutureResultI16(
     @JvmField internal var `returnValue`: Short = 0.toShort(),
     @JvmField internal var `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
 ) : Structure() {
     class UniffiByValue(
         `returnValue`: Short = 0.toShort(),
         `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
-    ): UniffiForeignFutureStructI16(`returnValue`,`callStatus`,), Structure.ByValue
+    ): UniffiForeignFutureResultI16(`returnValue`,`callStatus`,), Structure.ByValue
 
-   internal fun uniffiSetValue(other: UniffiForeignFutureStructI16) {
+   internal fun uniffiSetValue(other: UniffiForeignFutureResultI16) {
         `returnValue` = other.`returnValue`
         `callStatus` = other.`callStatus`
     }
 
 }
 internal interface UniffiForeignFutureCompleteI16 : com.sun.jna.Callback {
-    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureStructI16.UniffiByValue,)
+    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureResultI16.UniffiByValue,)
 }
 @Structure.FieldOrder("returnValue", "callStatus")
-internal open class UniffiForeignFutureStructU32(
+internal open class UniffiForeignFutureResultU32(
     @JvmField internal var `returnValue`: Int = 0,
     @JvmField internal var `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
 ) : Structure() {
     class UniffiByValue(
         `returnValue`: Int = 0,
         `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
-    ): UniffiForeignFutureStructU32(`returnValue`,`callStatus`,), Structure.ByValue
+    ): UniffiForeignFutureResultU32(`returnValue`,`callStatus`,), Structure.ByValue
 
-   internal fun uniffiSetValue(other: UniffiForeignFutureStructU32) {
+   internal fun uniffiSetValue(other: UniffiForeignFutureResultU32) {
         `returnValue` = other.`returnValue`
         `callStatus` = other.`callStatus`
     }
 
 }
 internal interface UniffiForeignFutureCompleteU32 : com.sun.jna.Callback {
-    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureStructU32.UniffiByValue,)
+    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureResultU32.UniffiByValue,)
 }
 @Structure.FieldOrder("returnValue", "callStatus")
-internal open class UniffiForeignFutureStructI32(
+internal open class UniffiForeignFutureResultI32(
     @JvmField internal var `returnValue`: Int = 0,
     @JvmField internal var `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
 ) : Structure() {
     class UniffiByValue(
         `returnValue`: Int = 0,
         `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
-    ): UniffiForeignFutureStructI32(`returnValue`,`callStatus`,), Structure.ByValue
+    ): UniffiForeignFutureResultI32(`returnValue`,`callStatus`,), Structure.ByValue
 
-   internal fun uniffiSetValue(other: UniffiForeignFutureStructI32) {
+   internal fun uniffiSetValue(other: UniffiForeignFutureResultI32) {
         `returnValue` = other.`returnValue`
         `callStatus` = other.`callStatus`
     }
 
 }
 internal interface UniffiForeignFutureCompleteI32 : com.sun.jna.Callback {
-    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureStructI32.UniffiByValue,)
+    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureResultI32.UniffiByValue,)
 }
 @Structure.FieldOrder("returnValue", "callStatus")
-internal open class UniffiForeignFutureStructU64(
+internal open class UniffiForeignFutureResultU64(
     @JvmField internal var `returnValue`: Long = 0.toLong(),
     @JvmField internal var `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
 ) : Structure() {
     class UniffiByValue(
         `returnValue`: Long = 0.toLong(),
         `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
-    ): UniffiForeignFutureStructU64(`returnValue`,`callStatus`,), Structure.ByValue
+    ): UniffiForeignFutureResultU64(`returnValue`,`callStatus`,), Structure.ByValue
 
-   internal fun uniffiSetValue(other: UniffiForeignFutureStructU64) {
+   internal fun uniffiSetValue(other: UniffiForeignFutureResultU64) {
         `returnValue` = other.`returnValue`
         `callStatus` = other.`callStatus`
     }
 
 }
 internal interface UniffiForeignFutureCompleteU64 : com.sun.jna.Callback {
-    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureStructU64.UniffiByValue,)
+    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureResultU64.UniffiByValue,)
 }
 @Structure.FieldOrder("returnValue", "callStatus")
-internal open class UniffiForeignFutureStructI64(
+internal open class UniffiForeignFutureResultI64(
     @JvmField internal var `returnValue`: Long = 0.toLong(),
     @JvmField internal var `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
 ) : Structure() {
     class UniffiByValue(
         `returnValue`: Long = 0.toLong(),
         `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
-    ): UniffiForeignFutureStructI64(`returnValue`,`callStatus`,), Structure.ByValue
+    ): UniffiForeignFutureResultI64(`returnValue`,`callStatus`,), Structure.ByValue
 
-   internal fun uniffiSetValue(other: UniffiForeignFutureStructI64) {
+   internal fun uniffiSetValue(other: UniffiForeignFutureResultI64) {
         `returnValue` = other.`returnValue`
         `callStatus` = other.`callStatus`
     }
 
 }
 internal interface UniffiForeignFutureCompleteI64 : com.sun.jna.Callback {
-    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureStructI64.UniffiByValue,)
+    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureResultI64.UniffiByValue,)
 }
 @Structure.FieldOrder("returnValue", "callStatus")
-internal open class UniffiForeignFutureStructF32(
+internal open class UniffiForeignFutureResultF32(
     @JvmField internal var `returnValue`: Float = 0.0f,
     @JvmField internal var `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
 ) : Structure() {
     class UniffiByValue(
         `returnValue`: Float = 0.0f,
         `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
-    ): UniffiForeignFutureStructF32(`returnValue`,`callStatus`,), Structure.ByValue
+    ): UniffiForeignFutureResultF32(`returnValue`,`callStatus`,), Structure.ByValue
 
-   internal fun uniffiSetValue(other: UniffiForeignFutureStructF32) {
+   internal fun uniffiSetValue(other: UniffiForeignFutureResultF32) {
         `returnValue` = other.`returnValue`
         `callStatus` = other.`callStatus`
     }
 
 }
 internal interface UniffiForeignFutureCompleteF32 : com.sun.jna.Callback {
-    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureStructF32.UniffiByValue,)
+    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureResultF32.UniffiByValue,)
 }
 @Structure.FieldOrder("returnValue", "callStatus")
-internal open class UniffiForeignFutureStructF64(
+internal open class UniffiForeignFutureResultF64(
     @JvmField internal var `returnValue`: Double = 0.0,
     @JvmField internal var `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
 ) : Structure() {
     class UniffiByValue(
         `returnValue`: Double = 0.0,
         `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
-    ): UniffiForeignFutureStructF64(`returnValue`,`callStatus`,), Structure.ByValue
+    ): UniffiForeignFutureResultF64(`returnValue`,`callStatus`,), Structure.ByValue
 
-   internal fun uniffiSetValue(other: UniffiForeignFutureStructF64) {
+   internal fun uniffiSetValue(other: UniffiForeignFutureResultF64) {
         `returnValue` = other.`returnValue`
         `callStatus` = other.`callStatus`
     }
 
 }
 internal interface UniffiForeignFutureCompleteF64 : com.sun.jna.Callback {
-    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureStructF64.UniffiByValue,)
+    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureResultF64.UniffiByValue,)
 }
 @Structure.FieldOrder("returnValue", "callStatus")
-internal open class UniffiForeignFutureStructPointer(
-    @JvmField internal var `returnValue`: Pointer = Pointer.NULL,
-    @JvmField internal var `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
-) : Structure() {
-    class UniffiByValue(
-        `returnValue`: Pointer = Pointer.NULL,
-        `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
-    ): UniffiForeignFutureStructPointer(`returnValue`,`callStatus`,), Structure.ByValue
-
-   internal fun uniffiSetValue(other: UniffiForeignFutureStructPointer) {
-        `returnValue` = other.`returnValue`
-        `callStatus` = other.`callStatus`
-    }
-
-}
-internal interface UniffiForeignFutureCompletePointer : com.sun.jna.Callback {
-    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureStructPointer.UniffiByValue,)
-}
-@Structure.FieldOrder("returnValue", "callStatus")
-internal open class UniffiForeignFutureStructRustBuffer(
+internal open class UniffiForeignFutureResultRustBuffer(
     @JvmField internal var `returnValue`: RustBuffer.ByValue = RustBuffer.ByValue(),
     @JvmField internal var `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
 ) : Structure() {
     class UniffiByValue(
         `returnValue`: RustBuffer.ByValue = RustBuffer.ByValue(),
         `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
-    ): UniffiForeignFutureStructRustBuffer(`returnValue`,`callStatus`,), Structure.ByValue
+    ): UniffiForeignFutureResultRustBuffer(`returnValue`,`callStatus`,), Structure.ByValue
 
-   internal fun uniffiSetValue(other: UniffiForeignFutureStructRustBuffer) {
+   internal fun uniffiSetValue(other: UniffiForeignFutureResultRustBuffer) {
         `returnValue` = other.`returnValue`
         `callStatus` = other.`callStatus`
     }
 
 }
 internal interface UniffiForeignFutureCompleteRustBuffer : com.sun.jna.Callback {
-    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureStructRustBuffer.UniffiByValue,)
+    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureResultRustBuffer.UniffiByValue,)
 }
 @Structure.FieldOrder("callStatus")
-internal open class UniffiForeignFutureStructVoid(
+internal open class UniffiForeignFutureResultVoid(
     @JvmField internal var `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
 ) : Structure() {
     class UniffiByValue(
         `callStatus`: UniffiRustCallStatus.ByValue = UniffiRustCallStatus.ByValue(),
-    ): UniffiForeignFutureStructVoid(`callStatus`,), Structure.ByValue
+    ): UniffiForeignFutureResultVoid(`callStatus`,), Structure.ByValue
 
-   internal fun uniffiSetValue(other: UniffiForeignFutureStructVoid) {
+   internal fun uniffiSetValue(other: UniffiForeignFutureResultVoid) {
         `callStatus` = other.`callStatus`
     }
 
 }
 internal interface UniffiForeignFutureCompleteVoid : com.sun.jna.Callback {
-    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureStructVoid.UniffiByValue,)
+    fun callback(`callbackData`: Long,`result`: UniffiForeignFutureResultVoid.UniffiByValue,)
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
 
-internal interface UniffiLib : Library {
-    companion object {
-        internal val INSTANCE: UniffiLib by lazy {
-            loadIndirect<UniffiLib>(componentName = "core_crypto")
-            .also { lib: UniffiLib ->
-                uniffiCheckContractApiVersion(lib)
-                uniffiCheckApiChecksums(lib)
-                }
-        }
+// For large crates we prevent `MethodTooLargeException` (see #2340)
+// N.B. the name of the extension is very misleading, since it is
+// rather `InterfaceTooLargeException`, caused by too many methods
+// in the interface for large crates.
+//
+// By splitting the otherwise huge interface into two parts
+// * UniffiLib (this)
+// * IntegrityCheckingUniffiLib
+// And all checksum methods are put into `IntegrityCheckingUniffiLib`
+// we allow for ~2x as many methods in the UniffiLib interface.
+//
+// Note: above all written when we used JNA's `loadIndirect` etc.
+// We now use JNA's "direct mapping" - unclear if same considerations apply exactly.
+internal object IntegrityCheckingUniffiLib {
+    init {
+        Native.register(IntegrityCheckingUniffiLib::class.java, findLibraryName(componentName = "core_crypto"))
+        uniffiCheckContractApiVersion(this)
+        uniffiCheckApiChecksums(this)
+    }
+
+    internal fun ensureInitialized() = Unit
+    external fun uniffi_core_crypto_checksum_func_generate_rekey_ack_message(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_hex_decode(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_hex_encode(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_max_message_size(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_ratchet_bump_pairing_epoch(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_ratchet_clear_all_sessions(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_ratchet_consume_rekey_ack(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_ratchet_decrypt_message_binary(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_ratchet_decrypt_with_rekey_message(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_ratchet_encrypt_message(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_ratchet_encrypt_message_binary(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_ratchet_export_session(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_ratchet_export_session_wrapped(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_ratchet_generate_rekey_ack(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_ratchet_generate_rekey_ack_binary(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_ratchet_generate_rekey_ack_binary_peek(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_ratchet_import_session(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_ratchet_peer_ids(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_ratchet_process_rekey_ack(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_ratchet_process_rekey_ack_binary(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_ratchet_process_synchronize(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_ratchet_recv_count(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_ratchet_remove_session(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_ratchet_send_count(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_ratchet_session_watermark(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_ratchet_snapshot_watermark(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_ratchet_synchronize_packet(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_ratchet_synchronize_packet_binary(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_compute_sha256(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_decapsulate_pq_secret_handle(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_decrypt_with_raw_key_32(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_derive_session_key_handle(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_destroy_all_kem_handles(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_destroy_all_pq_keypair_handles(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_destroy_kem_handle(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_destroy_pq_keypair_handle(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_encapsulate_pq_secret_handle(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_encrypt_with_raw_key_32(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_generate_pq_keypair_handle(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_generate_sas_code_with_kem_handle(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_get_pq_keypair_public(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_has_hardware_aes(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_initialize_pq_handshake(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_kem_sizes(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_ratchet_init_session_from_kem_handle(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_session_derivation_salt(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_session_key_decrypt(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_session_key_destroy(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_session_key_destroy_all(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_session_key_encrypt(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_session_key_hash(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_session_key_pin(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_session_key_unpin(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_trigger_panic_hardware_wipe(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_verify_mldsa_signature(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_clear_pq_pairing_registry(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_generate_pq_pairing_public(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_generate_mesh_identity(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_mdns_discover_once(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_mesh_configure_client(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_mesh_connect(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_mesh_connection_info(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_mesh_pause_for_doze(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_mesh_send_e2e_relay_forward(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_mesh_send_relay_forward(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_noise_destroy(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_noise_ikhfs_new(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_noise_is_transport(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_noise_read_message(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_noise_write_message(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_noise_xxhfs_new(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_quic_bridge_touch(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_quic_close(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_quic_close_peer(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_quic_is_connected(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_quic_note_peer_candidate_address(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_quic_recent_events(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_quic_record_decrypt_outcome(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_quic_registered_peers(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_quic_send_and_recv(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_quic_send_and_recv_to(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_tor_shield_active(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_tor_shield_start(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_tor_shield_stop(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_create_hardware_command_packet(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_create_notification_action_packet(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_create_notification_packet(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_create_outbound_sms_packet(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_create_sms_packet(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_generate_pairing_config(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_generate_path_challenge_tokens(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_generate_sas_code(
+    ): Int
+    external fun uniffi_core_crypto_checksum_func_verify_path_response_token(
+    ): Int
+    external fun ffi_core_crypto_uniffi_contract_version(
+    ): Int
+
+        
+}
+
+internal object UniffiLib {
+    
+
+    init {
+        Native.register(UniffiLib::class.java, findLibraryName(componentName = "core_crypto"))
+        uniffiEnsureInitialized()
         
     }
 
-    fun uniffi_core_crypto_fn_func_clear_pq_pairing_registry(uniffi_out_err: UniffiRustCallStatus, 
-    ): Unit
-    fun uniffi_core_crypto_fn_func_compute_sha256(`data`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    internal fun ensureInitialized() = Unit
+    external fun uniffi_core_crypto_fn_func_generate_rekey_ack_message(`peerIdentity`: RustBuffer.ByValue,`seq`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    fun uniffi_core_crypto_fn_func_create_hardware_command_packet(`commandType`: RustBuffer.ByValue,`payloadJson`: RustBuffer.ByValue,`timestamp`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_core_crypto_fn_func_hex_decode(`encoded`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    fun uniffi_core_crypto_fn_func_create_notification_action_packet(`sbnKey`: RustBuffer.ByValue,`actionIndex`: Int,`actionTitle`: RustBuffer.ByValue,`timestamp`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_core_crypto_fn_func_hex_encode(`data`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    fun uniffi_core_crypto_fn_func_create_notification_packet(`title`: RustBuffer.ByValue,`text`: RustBuffer.ByValue,`appPackage`: RustBuffer.ByValue,`timestamp`: Long,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_core_crypto_fn_func_create_outbound_sms_packet(`recipient`: RustBuffer.ByValue,`body`: RustBuffer.ByValue,`timestamp`: Long,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_core_crypto_fn_func_create_sms_packet(`sender`: RustBuffer.ByValue,`body`: RustBuffer.ByValue,`timestamp`: Long,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_core_crypto_fn_func_decapsulate_pq_secret_handle(`ciphertext`: RustBuffer.ByValue,`keypairHandle`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_core_crypto_fn_func_max_message_size(uniffi_out_err: Pointer, 
     ): Long
-    fun uniffi_core_crypto_fn_func_decrypt_with_raw_key_32(`sessionKey`: RustBuffer.ByValue,`nonce`: RustBuffer.ByValue,`ciphertext`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_core_crypto_fn_func_ratchet_bump_pairing_epoch(`peerIdentity`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    fun uniffi_core_crypto_fn_func_derive_session_key_handle(`kemHandleId`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_core_crypto_fn_func_ratchet_clear_all_sessions(uniffi_out_err: Pointer, 
+    ): Unit
+    external fun uniffi_core_crypto_fn_func_ratchet_consume_rekey_ack(`peerIdentity`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Byte
+    external fun uniffi_core_crypto_fn_func_ratchet_decrypt_message_binary(`peerIdentity`: RustBuffer.ByValue,`data`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_core_crypto_fn_func_ratchet_decrypt_with_rekey_message(`peerIdentity`: RustBuffer.ByValue,`nonce`: RustBuffer.ByValue,`ciphertext`: RustBuffer.ByValue,`rekeyCiphertext`: RustBuffer.ByValue,`rekeyX25519Pk`: RustBuffer.ByValue,`rekeyMlkemPk`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_core_crypto_fn_func_ratchet_encrypt_message(`peerIdentity`: RustBuffer.ByValue,`plaintext`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_core_crypto_fn_func_ratchet_encrypt_message_binary(`peerIdentity`: RustBuffer.ByValue,`plaintext`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_core_crypto_fn_func_ratchet_export_session(`peerIdentity`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_core_crypto_fn_func_ratchet_export_session_wrapped(`peerIdentity`: RustBuffer.ByValue,`wrapKey`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_core_crypto_fn_func_ratchet_generate_rekey_ack(`peerIdentity`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_core_crypto_fn_func_ratchet_generate_rekey_ack_binary(`peerIdentity`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_core_crypto_fn_func_ratchet_generate_rekey_ack_binary_peek(`peerIdentity`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_core_crypto_fn_func_ratchet_import_session(`peerIdentity`: RustBuffer.ByValue,`data`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Unit
+    external fun uniffi_core_crypto_fn_func_ratchet_peer_ids(uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_core_crypto_fn_func_ratchet_process_rekey_ack(`peerIdentity`: RustBuffer.ByValue,`seq`: Long,uniffi_out_err: Pointer, 
+    ): Byte
+    external fun uniffi_core_crypto_fn_func_ratchet_process_rekey_ack_binary(`peerIdentity`: RustBuffer.ByValue,`data`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Byte
+    external fun uniffi_core_crypto_fn_func_ratchet_process_synchronize(`peerIdentity`: RustBuffer.ByValue,`data`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Long
-    fun uniffi_core_crypto_fn_func_destroy_all_kem_handles(uniffi_out_err: UniffiRustCallStatus, 
-    ): Unit
-    fun uniffi_core_crypto_fn_func_destroy_all_pq_keypair_handles(uniffi_out_err: UniffiRustCallStatus, 
-    ): Unit
-    fun uniffi_core_crypto_fn_func_destroy_kem_handle(`kemHandleId`: Long,uniffi_out_err: UniffiRustCallStatus, 
-    ): Byte
-    fun uniffi_core_crypto_fn_func_destroy_pq_keypair_handle(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
-    ): Byte
-    fun uniffi_core_crypto_fn_func_dump_flight_data_recorder(uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_core_crypto_fn_func_encapsulate_pq_secret_handle(`peerX25519Pk`: RustBuffer.ByValue,`peerMlkemPk`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_core_crypto_fn_func_encrypt_with_raw_key_32(`sessionKey`: RustBuffer.ByValue,`data`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_core_crypto_fn_func_evaluate_connection_hierarchy(`wifiDirectActive`: Byte,`lanActive`: Byte,`publicEndpoint`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_core_crypto_fn_func_generate_client_identity_cert(uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_core_crypto_fn_func_generate_pairing_config(`hostPkHex`: RustBuffer.ByValue,`wireguardPkHex`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_core_crypto_fn_func_generate_path_challenge_tokens(`sessionKey`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_core_crypto_fn_func_generate_pq_keypair_handle(uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_core_crypto_fn_func_ratchet_recv_count(`peerIdentity`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Long
-    fun uniffi_core_crypto_fn_func_generate_pq_pairing_public(uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_core_crypto_fn_func_generate_rekey_ack_message(`peerIdentity`: RustBuffer.ByValue,`seq`: Long,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_core_crypto_fn_func_generate_sas_code(`hostPk`: RustBuffer.ByValue,`clientPk`: RustBuffer.ByValue,`sharedSecret`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_core_crypto_fn_func_generate_sas_code_with_kem_handle(`hostPk`: RustBuffer.ByValue,`clientMlkemPk`: RustBuffer.ByValue,`kemHandleId`: Long,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_core_crypto_fn_func_get_pq_keypair_public(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_core_crypto_fn_func_hex_decode(`encoded`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_core_crypto_fn_func_hex_encode(`data`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_core_crypto_fn_func_initialize_pq_handshake(uniffi_out_err: UniffiRustCallStatus, 
-    ): Unit
-    fun uniffi_core_crypto_fn_func_kem_sizes(uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_core_crypto_fn_func_listen_for_beacons(`timeoutSecs`: Long,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_core_crypto_fn_func_perform_stun_hole_punch(`stunHost`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_core_crypto_fn_func_quic_bind_server(`port`: Short,uniffi_out_err: UniffiRustCallStatus, 
-    ): Unit
-    fun uniffi_core_crypto_fn_func_quic_bridge_touch(uniffi_out_err: UniffiRustCallStatus, 
-    ): Unit
-    fun uniffi_core_crypto_fn_func_quic_capture_server_cert_hash(uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_core_crypto_fn_func_quic_connect(`host`: RustBuffer.ByValue,`port`: Short,`pinnedCertHashHex`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_core_crypto_fn_func_ratchet_remove_session(`peerIdentity`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Byte
-    fun uniffi_core_crypto_fn_func_quic_connect_pairing_bootstrap(`host`: RustBuffer.ByValue,`port`: Short,`pinnedCertHashHex`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): Byte
-    fun uniffi_core_crypto_fn_func_quic_connect_with_client_cert(`host`: RustBuffer.ByValue,`port`: Short,`pinnedCertHashHex`: RustBuffer.ByValue,`clientCertDer`: RustBuffer.ByValue,`clientKeyDer`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): Byte
-    fun uniffi_core_crypto_fn_func_quic_disconnect(uniffi_out_err: UniffiRustCallStatus, 
-    ): Unit
-    fun uniffi_core_crypto_fn_func_quic_disconnect_peer(`peerKey`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): Unit
-    fun uniffi_core_crypto_fn_func_quic_note_peer_candidate_address(`peerKey`: RustBuffer.ByValue,`host`: RustBuffer.ByValue,`port`: Short,uniffi_out_err: UniffiRustCallStatus, 
-    ): Byte
-    fun uniffi_core_crypto_fn_func_quic_registered_peers(uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_core_crypto_fn_func_quic_send_and_recv(`streamType`: Byte,`bodyJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_core_crypto_fn_func_quic_send_and_recv_to(`peerKey`: RustBuffer.ByValue,`streamType`: Byte,`bodyJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_core_crypto_fn_func_quic_server_cert_hash(uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_core_crypto_fn_func_quic_store_server_pin(`certHash`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): Unit
-    fun uniffi_core_crypto_fn_func_ratchet_bump_pairing_epoch(`peerIdentity`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_core_crypto_fn_func_ratchet_clear_all_sessions(uniffi_out_err: UniffiRustCallStatus, 
-    ): Unit
-    fun uniffi_core_crypto_fn_func_ratchet_consume_rekey_ack(`peerIdentity`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): Byte
-    fun uniffi_core_crypto_fn_func_ratchet_decrypt_message_binary(`peerIdentity`: RustBuffer.ByValue,`data`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_core_crypto_fn_func_ratchet_decrypt_with_rekey_message(`peerIdentity`: RustBuffer.ByValue,`nonce`: RustBuffer.ByValue,`ciphertext`: RustBuffer.ByValue,`rekeyCiphertext`: RustBuffer.ByValue,`rekeyX25519Pk`: RustBuffer.ByValue,`rekeyMlkemPk`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_core_crypto_fn_func_ratchet_encrypt_message(`peerIdentity`: RustBuffer.ByValue,`plaintext`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_core_crypto_fn_func_ratchet_encrypt_message_binary(`peerIdentity`: RustBuffer.ByValue,`plaintext`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_core_crypto_fn_func_ratchet_export_session(`peerIdentity`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_core_crypto_fn_func_ratchet_export_session_wrapped(`peerIdentity`: RustBuffer.ByValue,`wrapKey`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_core_crypto_fn_func_ratchet_generate_rekey_ack(`peerIdentity`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_core_crypto_fn_func_ratchet_generate_rekey_ack_binary(`peerIdentity`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_core_crypto_fn_func_ratchet_generate_rekey_ack_binary_peek(`peerIdentity`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_core_crypto_fn_func_ratchet_import_session(`peerIdentity`: RustBuffer.ByValue,`data`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): Unit
-    fun uniffi_core_crypto_fn_func_ratchet_init_session_from_kem_handle(`peerIdentity`: RustBuffer.ByValue,`isInitiator`: Byte,`keypairHandle`: Long,`kemHandleId`: Long,`peerX25519Pk`: RustBuffer.ByValue,`peerMlkemPk`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_core_crypto_fn_func_ratchet_peer_ids(uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_core_crypto_fn_func_ratchet_process_rekey_ack(`peerIdentity`: RustBuffer.ByValue,`seq`: Long,uniffi_out_err: UniffiRustCallStatus, 
-    ): Byte
-    fun uniffi_core_crypto_fn_func_ratchet_process_rekey_ack_binary(`peerIdentity`: RustBuffer.ByValue,`data`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): Byte
-    fun uniffi_core_crypto_fn_func_ratchet_process_synchronize(`peerIdentity`: RustBuffer.ByValue,`data`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_core_crypto_fn_func_ratchet_send_count(`peerIdentity`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Long
-    fun uniffi_core_crypto_fn_func_ratchet_recv_count(`peerIdentity`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_core_crypto_fn_func_ratchet_session_watermark(`peerIdentity`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_core_crypto_fn_func_ratchet_snapshot_watermark(`data`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_core_crypto_fn_func_ratchet_synchronize_packet(`peerIdentity`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_core_crypto_fn_func_ratchet_synchronize_packet_binary(`peerIdentity`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_core_crypto_fn_func_compute_sha256(`data`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_core_crypto_fn_func_decapsulate_pq_secret_handle(`ciphertext`: RustBuffer.ByValue,`keypairHandle`: Long,uniffi_out_err: Pointer, 
     ): Long
-    fun uniffi_core_crypto_fn_func_ratchet_remove_session(`peerIdentity`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): Byte
-    fun uniffi_core_crypto_fn_func_ratchet_send_count(`peerIdentity`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_core_crypto_fn_func_decrypt_with_raw_key_32(`sessionKey`: RustBuffer.ByValue,`nonce`: RustBuffer.ByValue,`ciphertext`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_core_crypto_fn_func_derive_session_key_handle(`kemHandleId`: Long,uniffi_out_err: Pointer, 
     ): Long
-    fun uniffi_core_crypto_fn_func_ratchet_session_watermark(`peerIdentity`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_core_crypto_fn_func_destroy_all_kem_handles(uniffi_out_err: Pointer, 
+    ): Unit
+    external fun uniffi_core_crypto_fn_func_destroy_all_pq_keypair_handles(uniffi_out_err: Pointer, 
+    ): Unit
+    external fun uniffi_core_crypto_fn_func_destroy_kem_handle(`kemHandleId`: Long,uniffi_out_err: Pointer, 
+    ): Byte
+    external fun uniffi_core_crypto_fn_func_destroy_pq_keypair_handle(`handle`: Long,uniffi_out_err: Pointer, 
+    ): Byte
+    external fun uniffi_core_crypto_fn_func_encapsulate_pq_secret_handle(`peerX25519Pk`: RustBuffer.ByValue,`peerMlkemPk`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    fun uniffi_core_crypto_fn_func_ratchet_snapshot_watermark(`data`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_core_crypto_fn_func_encrypt_with_raw_key_32(`sessionKey`: RustBuffer.ByValue,`data`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    fun uniffi_core_crypto_fn_func_ratchet_synchronize_packet(`peerIdentity`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_core_crypto_fn_func_ratchet_synchronize_packet_binary(`peerIdentity`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_core_crypto_fn_func_session_derivation_salt(uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_core_crypto_fn_func_session_key_create(`keyBytes`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_core_crypto_fn_func_generate_pq_keypair_handle(uniffi_out_err: Pointer, 
     ): Long
-    fun uniffi_core_crypto_fn_func_session_key_decrypt(`handle`: Long,`nonce`: RustBuffer.ByValue,`ciphertext`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_core_crypto_fn_func_generate_sas_code_with_kem_handle(`hostPk`: RustBuffer.ByValue,`clientMlkemPk`: RustBuffer.ByValue,`kemHandleId`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    fun uniffi_core_crypto_fn_func_session_key_destroy(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
-    ): Unit
-    fun uniffi_core_crypto_fn_func_session_key_destroy_all(uniffi_out_err: UniffiRustCallStatus, 
-    ): Unit
-    fun uniffi_core_crypto_fn_func_session_key_encrypt(`handle`: Long,`data`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_core_crypto_fn_func_get_pq_keypair_public(`handle`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    fun uniffi_core_crypto_fn_func_session_key_hash(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
-    ): RustBuffer.ByValue
-    fun uniffi_core_crypto_fn_func_session_key_pin(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_core_crypto_fn_func_has_hardware_aes(uniffi_out_err: Pointer, 
     ): Byte
-    fun uniffi_core_crypto_fn_func_session_key_unpin(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_core_crypto_fn_func_initialize_pq_handshake(uniffi_out_err: Pointer, 
     ): Unit
-    fun uniffi_core_crypto_fn_func_toggle_flight_data_recorder(`enabled`: Byte,uniffi_out_err: UniffiRustCallStatus, 
-    ): Unit
-    fun uniffi_core_crypto_fn_func_trigger_panic_hardware_wipe(uniffi_out_err: UniffiRustCallStatus, 
-    ): Unit
-    fun uniffi_core_crypto_fn_func_verify_mldsa_signature(`payload`: RustBuffer.ByValue,`signature`: RustBuffer.ByValue,`publicKey`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): Byte
-    fun uniffi_core_crypto_fn_func_verify_path_response_token(`sessionKey`: RustBuffer.ByValue,`challengeToken`: RustBuffer.ByValue,`responseToken`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): Byte
-    fun ffi_core_crypto_rustbuffer_alloc(`size`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_core_crypto_fn_func_kem_sizes(uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    fun ffi_core_crypto_rustbuffer_from_bytes(`bytes`: ForeignBytes.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_core_crypto_fn_func_ratchet_init_session_from_kem_handle(`peerIdentity`: RustBuffer.ByValue,`isInitiator`: Byte,`keypairHandle`: Long,`kemHandleId`: Long,`peerX25519Pk`: RustBuffer.ByValue,`peerMlkemPk`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    fun ffi_core_crypto_rustbuffer_free(`buf`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): Unit
-    fun ffi_core_crypto_rustbuffer_reserve(`buf`: RustBuffer.ByValue,`additional`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_core_crypto_fn_func_session_derivation_salt(uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    fun ffi_core_crypto_rust_future_poll_u8(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
+    external fun uniffi_core_crypto_fn_func_session_key_decrypt(`handle`: Long,`nonce`: RustBuffer.ByValue,`ciphertext`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_core_crypto_fn_func_session_key_destroy(`handle`: Long,uniffi_out_err: Pointer, 
     ): Unit
-    fun ffi_core_crypto_rust_future_cancel_u8(`handle`: Long,
+    external fun uniffi_core_crypto_fn_func_session_key_destroy_all(uniffi_out_err: Pointer, 
     ): Unit
-    fun ffi_core_crypto_rust_future_free_u8(`handle`: Long,
-    ): Unit
-    fun ffi_core_crypto_rust_future_complete_u8(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_core_crypto_fn_func_session_key_encrypt(`handle`: Long,`data`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_core_crypto_fn_func_session_key_hash(`handle`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_core_crypto_fn_func_session_key_pin(`handle`: Long,uniffi_out_err: Pointer, 
     ): Byte
-    fun ffi_core_crypto_rust_future_poll_i8(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
+    external fun uniffi_core_crypto_fn_func_session_key_unpin(`handle`: Long,uniffi_out_err: Pointer, 
     ): Unit
-    fun ffi_core_crypto_rust_future_cancel_i8(`handle`: Long,
+    external fun uniffi_core_crypto_fn_func_trigger_panic_hardware_wipe(uniffi_out_err: Pointer, 
     ): Unit
-    fun ffi_core_crypto_rust_future_free_i8(`handle`: Long,
-    ): Unit
-    fun ffi_core_crypto_rust_future_complete_i8(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_core_crypto_fn_func_verify_mldsa_signature(`payload`: RustBuffer.ByValue,`signature`: RustBuffer.ByValue,`publicKey`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Byte
-    fun ffi_core_crypto_rust_future_poll_u16(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
+    external fun uniffi_core_crypto_fn_func_clear_pq_pairing_registry(uniffi_out_err: Pointer, 
     ): Unit
-    fun ffi_core_crypto_rust_future_cancel_u16(`handle`: Long,
+    external fun uniffi_core_crypto_fn_func_generate_pq_pairing_public(uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_core_crypto_fn_func_generate_mesh_identity(uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_core_crypto_fn_func_mdns_discover_once(`expectedTokenKey`: RustBuffer.ByValue,`timeoutMs`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_core_crypto_fn_func_mesh_configure_client(`secretKeyHex`: RustBuffer.ByValue,`directP2pEnabled`: Byte,`torShieldEnabled`: Byte,`customRelayUrl`: RustBuffer.ByValue,`alwaysOnLowLatency`: Byte,`artiStateDir`: RustBuffer.ByValue,`artiCacheDir`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_core_crypto_fn_func_mesh_connect(`endpointId`: RustBuffer.ByValue,`relayUrl`: RustBuffer.ByValue,`directAddrs`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Byte
+    external fun uniffi_core_crypto_fn_func_mesh_connection_info(`endpointId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_core_crypto_fn_func_mesh_pause_for_doze(uniffi_out_err: Pointer, 
     ): Unit
-    fun ffi_core_crypto_rust_future_free_u16(`handle`: Long,
+    external fun uniffi_core_crypto_fn_func_mesh_send_e2e_relay_forward(`relayPeerId`: RustBuffer.ByValue,`targetPeerIdentity`: RustBuffer.ByValue,`targetEndpointId`: RustBuffer.ByValue,`innerStreamType`: Byte,`plaintextPayload`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_core_crypto_fn_func_mesh_send_relay_forward(`relayPeerId`: RustBuffer.ByValue,`targetEndpointId`: RustBuffer.ByValue,`innerStreamType`: Byte,`encryptedPayload`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_core_crypto_fn_func_noise_destroy(`handle`: Long,uniffi_out_err: Pointer, 
     ): Unit
-    fun ffi_core_crypto_rust_future_complete_u16(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
-    ): Short
-    fun ffi_core_crypto_rust_future_poll_i16(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
+    external fun uniffi_core_crypto_fn_func_noise_ikhfs_new(`initiator`: Byte,`localX25519Sk`: RustBuffer.ByValue,`remoteX25519Pk`: RustBuffer.ByValue,`prologue`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Long
+    external fun uniffi_core_crypto_fn_func_noise_is_transport(`handle`: Long,uniffi_out_err: Pointer, 
+    ): Byte
+    external fun uniffi_core_crypto_fn_func_noise_read_message(`handle`: Long,`message`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_core_crypto_fn_func_noise_write_message(`handle`: Long,`payload`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_core_crypto_fn_func_noise_xxhfs_new(`initiator`: Byte,`localX25519Sk`: RustBuffer.ByValue,`prologue`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Long
+    external fun uniffi_core_crypto_fn_func_quic_bridge_touch(uniffi_out_err: Pointer, 
     ): Unit
-    fun ffi_core_crypto_rust_future_cancel_i16(`handle`: Long,
+    external fun uniffi_core_crypto_fn_func_quic_close(uniffi_out_err: Pointer, 
     ): Unit
-    fun ffi_core_crypto_rust_future_free_i16(`handle`: Long,
+    external fun uniffi_core_crypto_fn_func_quic_close_peer(`peerKey`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
-    fun ffi_core_crypto_rust_future_complete_i16(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
-    ): Short
-    fun ffi_core_crypto_rust_future_poll_u32(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
+    external fun uniffi_core_crypto_fn_func_quic_is_connected(uniffi_out_err: Pointer, 
+    ): Byte
+    external fun uniffi_core_crypto_fn_func_quic_note_peer_candidate_address(`peerKey`: RustBuffer.ByValue,`addr`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Byte
+    external fun uniffi_core_crypto_fn_func_quic_recent_events(uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_core_crypto_fn_func_quic_record_decrypt_outcome(`label`: RustBuffer.ByValue,`outcome`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
-    fun ffi_core_crypto_rust_future_cancel_u32(`handle`: Long,
+    external fun uniffi_core_crypto_fn_func_quic_registered_peers(uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_core_crypto_fn_func_quic_send_and_recv(`streamType`: Byte,`bodyJson`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_core_crypto_fn_func_quic_send_and_recv_to(`peerKey`: RustBuffer.ByValue,`streamType`: Byte,`bodyJson`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_core_crypto_fn_func_tor_shield_active(uniffi_out_err: Pointer, 
+    ): Byte
+    external fun uniffi_core_crypto_fn_func_tor_shield_start(`artiStateDir`: RustBuffer.ByValue,`artiCacheDir`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_core_crypto_fn_func_tor_shield_stop(uniffi_out_err: Pointer, 
     ): Unit
-    fun ffi_core_crypto_rust_future_free_u32(`handle`: Long,
+    external fun uniffi_core_crypto_fn_func_create_hardware_command_packet(`commandType`: RustBuffer.ByValue,`payloadJson`: RustBuffer.ByValue,`timestamp`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_core_crypto_fn_func_create_notification_action_packet(`sbnKey`: RustBuffer.ByValue,`actionIndex`: Int,`actionTitle`: RustBuffer.ByValue,`timestamp`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_core_crypto_fn_func_create_notification_packet(`title`: RustBuffer.ByValue,`text`: RustBuffer.ByValue,`appPackage`: RustBuffer.ByValue,`timestamp`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_core_crypto_fn_func_create_outbound_sms_packet(`recipient`: RustBuffer.ByValue,`body`: RustBuffer.ByValue,`timestamp`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_core_crypto_fn_func_create_sms_packet(`sender`: RustBuffer.ByValue,`body`: RustBuffer.ByValue,`timestamp`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_core_crypto_fn_func_generate_pairing_config(`hostPkHex`: RustBuffer.ByValue,`hostX25519PkHex`: RustBuffer.ByValue,`endpointId`: RustBuffer.ByValue,`relayUrl`: RustBuffer.ByValue,`includeDirectIp`: Byte,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_core_crypto_fn_func_generate_path_challenge_tokens(`sessionKey`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_core_crypto_fn_func_generate_sas_code(`hostPk`: RustBuffer.ByValue,`clientPk`: RustBuffer.ByValue,`sharedSecret`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_core_crypto_fn_func_verify_path_response_token(`sessionKey`: RustBuffer.ByValue,`challengeToken`: RustBuffer.ByValue,`responseToken`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Byte
+    external fun ffi_core_crypto_rustbuffer_alloc(`size`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun ffi_core_crypto_rustbuffer_from_bytes(`bytes`: ForeignBytes.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun ffi_core_crypto_rustbuffer_free(`buf`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
-    fun ffi_core_crypto_rust_future_complete_u32(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun ffi_core_crypto_rustbuffer_reserve(`buf`: RustBuffer.ByValue,`additional`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun ffi_core_crypto_rust_future_poll_u8(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
+    ): Unit
+    external fun ffi_core_crypto_rust_future_cancel_u8(`handle`: Long,
+    ): Unit
+    external fun ffi_core_crypto_rust_future_free_u8(`handle`: Long,
+    ): Unit
+    external fun ffi_core_crypto_rust_future_complete_u8(`handle`: Long,uniffi_out_err: Pointer, 
     ): Int
-    fun ffi_core_crypto_rust_future_poll_i32(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
+    external fun ffi_core_crypto_rust_future_poll_i8(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
     ): Unit
-    fun ffi_core_crypto_rust_future_cancel_i32(`handle`: Long,
+    external fun ffi_core_crypto_rust_future_cancel_i8(`handle`: Long,
     ): Unit
-    fun ffi_core_crypto_rust_future_free_i32(`handle`: Long,
+    external fun ffi_core_crypto_rust_future_free_i8(`handle`: Long,
     ): Unit
-    fun ffi_core_crypto_rust_future_complete_i32(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun ffi_core_crypto_rust_future_complete_i8(`handle`: Long,uniffi_out_err: Pointer, 
+    ): Byte
+    external fun ffi_core_crypto_rust_future_poll_u16(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
+    ): Unit
+    external fun ffi_core_crypto_rust_future_cancel_u16(`handle`: Long,
+    ): Unit
+    external fun ffi_core_crypto_rust_future_free_u16(`handle`: Long,
+    ): Unit
+    external fun ffi_core_crypto_rust_future_complete_u16(`handle`: Long,uniffi_out_err: Pointer, 
     ): Int
-    fun ffi_core_crypto_rust_future_poll_u64(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
+    external fun ffi_core_crypto_rust_future_poll_i16(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
     ): Unit
-    fun ffi_core_crypto_rust_future_cancel_u64(`handle`: Long,
+    external fun ffi_core_crypto_rust_future_cancel_i16(`handle`: Long,
     ): Unit
-    fun ffi_core_crypto_rust_future_free_u64(`handle`: Long,
+    external fun ffi_core_crypto_rust_future_free_i16(`handle`: Long,
     ): Unit
-    fun ffi_core_crypto_rust_future_complete_u64(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun ffi_core_crypto_rust_future_complete_i16(`handle`: Long,uniffi_out_err: Pointer, 
+    ): Short
+    external fun ffi_core_crypto_rust_future_poll_u32(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
+    ): Unit
+    external fun ffi_core_crypto_rust_future_cancel_u32(`handle`: Long,
+    ): Unit
+    external fun ffi_core_crypto_rust_future_free_u32(`handle`: Long,
+    ): Unit
+    external fun ffi_core_crypto_rust_future_complete_u32(`handle`: Long,uniffi_out_err: Pointer, 
+    ): Int
+    external fun ffi_core_crypto_rust_future_poll_i32(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
+    ): Unit
+    external fun ffi_core_crypto_rust_future_cancel_i32(`handle`: Long,
+    ): Unit
+    external fun ffi_core_crypto_rust_future_free_i32(`handle`: Long,
+    ): Unit
+    external fun ffi_core_crypto_rust_future_complete_i32(`handle`: Long,uniffi_out_err: Pointer, 
+    ): Int
+    external fun ffi_core_crypto_rust_future_poll_u64(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
+    ): Unit
+    external fun ffi_core_crypto_rust_future_cancel_u64(`handle`: Long,
+    ): Unit
+    external fun ffi_core_crypto_rust_future_free_u64(`handle`: Long,
+    ): Unit
+    external fun ffi_core_crypto_rust_future_complete_u64(`handle`: Long,uniffi_out_err: Pointer, 
     ): Long
-    fun ffi_core_crypto_rust_future_poll_i64(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
+    external fun ffi_core_crypto_rust_future_poll_i64(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
     ): Unit
-    fun ffi_core_crypto_rust_future_cancel_i64(`handle`: Long,
+    external fun ffi_core_crypto_rust_future_cancel_i64(`handle`: Long,
     ): Unit
-    fun ffi_core_crypto_rust_future_free_i64(`handle`: Long,
+    external fun ffi_core_crypto_rust_future_free_i64(`handle`: Long,
     ): Unit
-    fun ffi_core_crypto_rust_future_complete_i64(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun ffi_core_crypto_rust_future_complete_i64(`handle`: Long,uniffi_out_err: Pointer, 
     ): Long
-    fun ffi_core_crypto_rust_future_poll_f32(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
+    external fun ffi_core_crypto_rust_future_poll_f32(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
     ): Unit
-    fun ffi_core_crypto_rust_future_cancel_f32(`handle`: Long,
+    external fun ffi_core_crypto_rust_future_cancel_f32(`handle`: Long,
     ): Unit
-    fun ffi_core_crypto_rust_future_free_f32(`handle`: Long,
+    external fun ffi_core_crypto_rust_future_free_f32(`handle`: Long,
     ): Unit
-    fun ffi_core_crypto_rust_future_complete_f32(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun ffi_core_crypto_rust_future_complete_f32(`handle`: Long,uniffi_out_err: Pointer, 
     ): Float
-    fun ffi_core_crypto_rust_future_poll_f64(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
+    external fun ffi_core_crypto_rust_future_poll_f64(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
     ): Unit
-    fun ffi_core_crypto_rust_future_cancel_f64(`handle`: Long,
+    external fun ffi_core_crypto_rust_future_cancel_f64(`handle`: Long,
     ): Unit
-    fun ffi_core_crypto_rust_future_free_f64(`handle`: Long,
+    external fun ffi_core_crypto_rust_future_free_f64(`handle`: Long,
     ): Unit
-    fun ffi_core_crypto_rust_future_complete_f64(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun ffi_core_crypto_rust_future_complete_f64(`handle`: Long,uniffi_out_err: Pointer, 
     ): Double
-    fun ffi_core_crypto_rust_future_poll_pointer(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
+    external fun ffi_core_crypto_rust_future_poll_rust_buffer(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
     ): Unit
-    fun ffi_core_crypto_rust_future_cancel_pointer(`handle`: Long,
+    external fun ffi_core_crypto_rust_future_cancel_rust_buffer(`handle`: Long,
     ): Unit
-    fun ffi_core_crypto_rust_future_free_pointer(`handle`: Long,
+    external fun ffi_core_crypto_rust_future_free_rust_buffer(`handle`: Long,
     ): Unit
-    fun ffi_core_crypto_rust_future_complete_pointer(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
-    ): Pointer
-    fun ffi_core_crypto_rust_future_poll_rust_buffer(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
-    ): Unit
-    fun ffi_core_crypto_rust_future_cancel_rust_buffer(`handle`: Long,
-    ): Unit
-    fun ffi_core_crypto_rust_future_free_rust_buffer(`handle`: Long,
-    ): Unit
-    fun ffi_core_crypto_rust_future_complete_rust_buffer(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun ffi_core_crypto_rust_future_complete_rust_buffer(`handle`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    fun ffi_core_crypto_rust_future_poll_void(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
+    external fun ffi_core_crypto_rust_future_poll_void(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
     ): Unit
-    fun ffi_core_crypto_rust_future_cancel_void(`handle`: Long,
+    external fun ffi_core_crypto_rust_future_cancel_void(`handle`: Long,
     ): Unit
-    fun ffi_core_crypto_rust_future_free_void(`handle`: Long,
+    external fun ffi_core_crypto_rust_future_free_void(`handle`: Long,
     ): Unit
-    fun ffi_core_crypto_rust_future_complete_void(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun ffi_core_crypto_rust_future_complete_void(`handle`: Long,uniffi_out_err: Pointer, 
     ): Unit
-    fun uniffi_core_crypto_checksum_func_clear_pq_pairing_registry(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_compute_sha256(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_create_hardware_command_packet(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_create_notification_action_packet(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_create_notification_packet(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_create_outbound_sms_packet(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_create_sms_packet(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_decapsulate_pq_secret_handle(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_decrypt_with_raw_key_32(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_derive_session_key_handle(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_destroy_all_kem_handles(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_destroy_all_pq_keypair_handles(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_destroy_kem_handle(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_destroy_pq_keypair_handle(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_dump_flight_data_recorder(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_encapsulate_pq_secret_handle(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_encrypt_with_raw_key_32(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_evaluate_connection_hierarchy(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_generate_client_identity_cert(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_generate_pairing_config(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_generate_path_challenge_tokens(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_generate_pq_keypair_handle(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_generate_pq_pairing_public(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_generate_rekey_ack_message(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_generate_sas_code(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_generate_sas_code_with_kem_handle(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_get_pq_keypair_public(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_hex_decode(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_hex_encode(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_initialize_pq_handshake(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_kem_sizes(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_listen_for_beacons(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_perform_stun_hole_punch(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_quic_bind_server(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_quic_bridge_touch(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_quic_capture_server_cert_hash(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_quic_connect(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_quic_connect_pairing_bootstrap(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_quic_connect_with_client_cert(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_quic_disconnect(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_quic_disconnect_peer(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_quic_note_peer_candidate_address(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_quic_registered_peers(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_quic_send_and_recv(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_quic_send_and_recv_to(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_quic_server_cert_hash(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_quic_store_server_pin(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_ratchet_bump_pairing_epoch(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_ratchet_clear_all_sessions(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_ratchet_consume_rekey_ack(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_ratchet_decrypt_message_binary(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_ratchet_decrypt_with_rekey_message(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_ratchet_encrypt_message(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_ratchet_encrypt_message_binary(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_ratchet_export_session(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_ratchet_export_session_wrapped(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_ratchet_generate_rekey_ack(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_ratchet_generate_rekey_ack_binary(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_ratchet_generate_rekey_ack_binary_peek(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_ratchet_import_session(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_ratchet_init_session_from_kem_handle(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_ratchet_peer_ids(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_ratchet_process_rekey_ack(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_ratchet_process_rekey_ack_binary(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_ratchet_process_synchronize(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_ratchet_recv_count(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_ratchet_remove_session(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_ratchet_send_count(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_ratchet_session_watermark(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_ratchet_snapshot_watermark(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_ratchet_synchronize_packet(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_ratchet_synchronize_packet_binary(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_session_derivation_salt(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_session_key_create(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_session_key_decrypt(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_session_key_destroy(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_session_key_destroy_all(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_session_key_encrypt(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_session_key_hash(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_session_key_pin(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_session_key_unpin(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_toggle_flight_data_recorder(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_trigger_panic_hardware_wipe(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_verify_mldsa_signature(
-    ): Short
-    fun uniffi_core_crypto_checksum_func_verify_path_response_token(
-    ): Short
-    fun ffi_core_crypto_uniffi_contract_version(
-    ): Int
-    
+
+        
 }
 
-private fun uniffiCheckContractApiVersion(lib: UniffiLib) {
+private fun uniffiCheckContractApiVersion(lib: IntegrityCheckingUniffiLib) {
     // Get the bindings contract version from our ComponentInterface
-    val bindings_contract_version = 26
+    val bindings_contract_version = 33
     // Get the scaffolding contract version by calling the into the dylib
     val scaffolding_contract_version = lib.ffi_core_crypto_uniffi_contract_version()
     if (bindings_contract_version != scaffolding_contract_version) {
         throw RuntimeException("UniFFI contract version mismatch: try cleaning and rebuilding your project")
     }
 }
-
 @Suppress("UNUSED_PARAMETER")
-private fun uniffiCheckApiChecksums(lib: UniffiLib) {
-    if (lib.uniffi_core_crypto_checksum_func_clear_pq_pairing_registry() != 26811.toShort()) {
+private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
+    if ((lib.uniffi_core_crypto_checksum_func_generate_rekey_ack_message() and 0xFFFF) != 65505) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_compute_sha256() != 40394.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_hex_decode() and 0xFFFF) != 46308) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_create_hardware_command_packet() != 19744.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_hex_encode() and 0xFFFF) != 28760) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_create_notification_action_packet() != 25267.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_max_message_size() and 0xFFFF) != 2553) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_create_notification_packet() != 35837.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_ratchet_bump_pairing_epoch() and 0xFFFF) != 21603) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_create_outbound_sms_packet() != 47502.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_ratchet_clear_all_sessions() and 0xFFFF) != 64826) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_create_sms_packet() != 43116.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_ratchet_consume_rekey_ack() and 0xFFFF) != 4493) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_decapsulate_pq_secret_handle() != 698.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_ratchet_decrypt_message_binary() and 0xFFFF) != 12379) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_decrypt_with_raw_key_32() != 60802.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_ratchet_decrypt_with_rekey_message() and 0xFFFF) != 62892) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_derive_session_key_handle() != 63737.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_ratchet_encrypt_message() and 0xFFFF) != 25974) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_destroy_all_kem_handles() != 61412.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_ratchet_encrypt_message_binary() and 0xFFFF) != 40758) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_destroy_all_pq_keypair_handles() != 34795.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_ratchet_export_session() and 0xFFFF) != 50428) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_destroy_kem_handle() != 42496.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_ratchet_export_session_wrapped() and 0xFFFF) != 7128) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_destroy_pq_keypair_handle() != 30955.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_ratchet_generate_rekey_ack() and 0xFFFF) != 47943) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_dump_flight_data_recorder() != 32804.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_ratchet_generate_rekey_ack_binary() and 0xFFFF) != 64616) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_encapsulate_pq_secret_handle() != 38357.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_ratchet_generate_rekey_ack_binary_peek() and 0xFFFF) != 43533) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_encrypt_with_raw_key_32() != 60649.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_ratchet_import_session() and 0xFFFF) != 14224) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_evaluate_connection_hierarchy() != 55367.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_ratchet_peer_ids() and 0xFFFF) != 33698) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_generate_client_identity_cert() != 51801.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_ratchet_process_rekey_ack() and 0xFFFF) != 56000) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_generate_pairing_config() != 40067.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_ratchet_process_rekey_ack_binary() and 0xFFFF) != 12317) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_generate_path_challenge_tokens() != 61804.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_ratchet_process_synchronize() and 0xFFFF) != 25293) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_generate_pq_keypair_handle() != 38617.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_ratchet_recv_count() and 0xFFFF) != 17653) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_generate_pq_pairing_public() != 50914.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_ratchet_remove_session() and 0xFFFF) != 30531) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_generate_rekey_ack_message() != 3953.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_ratchet_send_count() and 0xFFFF) != 38385) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_generate_sas_code() != 14450.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_ratchet_session_watermark() and 0xFFFF) != 49263) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_generate_sas_code_with_kem_handle() != 41168.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_ratchet_snapshot_watermark() and 0xFFFF) != 28180) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_get_pq_keypair_public() != 48094.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_ratchet_synchronize_packet() and 0xFFFF) != 5957) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_hex_decode() != 45804.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_ratchet_synchronize_packet_binary() and 0xFFFF) != 1178) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_hex_encode() != 52476.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_compute_sha256() and 0xFFFF) != 53494) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_initialize_pq_handshake() != 6463.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_decapsulate_pq_secret_handle() and 0xFFFF) != 25685) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_kem_sizes() != 4871.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_decrypt_with_raw_key_32() and 0xFFFF) != 17349) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_listen_for_beacons() != 2020.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_derive_session_key_handle() and 0xFFFF) != 19825) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_perform_stun_hole_punch() != 33648.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_destroy_all_kem_handles() and 0xFFFF) != 50210) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_quic_bind_server() != 33706.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_destroy_all_pq_keypair_handles() and 0xFFFF) != 3987) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_quic_bridge_touch() != 40012.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_destroy_kem_handle() and 0xFFFF) != 33257) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_quic_capture_server_cert_hash() != 14646.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_destroy_pq_keypair_handle() and 0xFFFF) != 36737) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_quic_connect() != 59535.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_encapsulate_pq_secret_handle() and 0xFFFF) != 11160) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_quic_connect_pairing_bootstrap() != 19438.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_encrypt_with_raw_key_32() and 0xFFFF) != 6686) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_quic_connect_with_client_cert() != 38982.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_generate_pq_keypair_handle() and 0xFFFF) != 20064) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_quic_disconnect() != 12258.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_generate_sas_code_with_kem_handle() and 0xFFFF) != 40669) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_quic_disconnect_peer() != 35850.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_get_pq_keypair_public() and 0xFFFF) != 5756) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_quic_note_peer_candidate_address() != 49314.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_has_hardware_aes() and 0xFFFF) != 1519) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_quic_registered_peers() != 220.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_initialize_pq_handshake() and 0xFFFF) != 31153) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_quic_send_and_recv() != 33263.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_kem_sizes() and 0xFFFF) != 38375) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_quic_send_and_recv_to() != 4617.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_ratchet_init_session_from_kem_handle() and 0xFFFF) != 62989) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_quic_server_cert_hash() != 37359.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_session_derivation_salt() and 0xFFFF) != 15568) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_quic_store_server_pin() != 39505.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_session_key_decrypt() and 0xFFFF) != 59481) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_ratchet_bump_pairing_epoch() != 25355.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_session_key_destroy() and 0xFFFF) != 31949) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_ratchet_clear_all_sessions() != 28796.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_session_key_destroy_all() and 0xFFFF) != 51643) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_ratchet_consume_rekey_ack() != 30610.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_session_key_encrypt() and 0xFFFF) != 35468) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_ratchet_decrypt_message_binary() != 47629.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_session_key_hash() and 0xFFFF) != 14530) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_ratchet_decrypt_with_rekey_message() != 56293.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_session_key_pin() and 0xFFFF) != 5456) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_ratchet_encrypt_message() != 55841.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_session_key_unpin() and 0xFFFF) != 49020) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_ratchet_encrypt_message_binary() != 39239.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_trigger_panic_hardware_wipe() and 0xFFFF) != 47568) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_ratchet_export_session() != 43761.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_verify_mldsa_signature() and 0xFFFF) != 40812) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_ratchet_export_session_wrapped() != 4820.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_clear_pq_pairing_registry() and 0xFFFF) != 53458) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_ratchet_generate_rekey_ack() != 62951.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_generate_pq_pairing_public() and 0xFFFF) != 16226) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_ratchet_generate_rekey_ack_binary() != 42659.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_generate_mesh_identity() and 0xFFFF) != 27944) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_ratchet_generate_rekey_ack_binary_peek() != 42709.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_mdns_discover_once() and 0xFFFF) != 38048) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_ratchet_import_session() != 34088.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_mesh_configure_client() and 0xFFFF) != 42074) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_ratchet_init_session_from_kem_handle() != 21788.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_mesh_connect() and 0xFFFF) != 65137) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_ratchet_peer_ids() != 13027.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_mesh_connection_info() and 0xFFFF) != 16553) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_ratchet_process_rekey_ack() != 46160.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_mesh_pause_for_doze() and 0xFFFF) != 8120) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_ratchet_process_rekey_ack_binary() != 65306.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_mesh_send_e2e_relay_forward() and 0xFFFF) != 33122) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_ratchet_process_synchronize() != 33309.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_mesh_send_relay_forward() and 0xFFFF) != 35745) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_ratchet_recv_count() != 12993.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_noise_destroy() and 0xFFFF) != 46786) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_ratchet_remove_session() != 23226.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_noise_ikhfs_new() and 0xFFFF) != 17723) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_ratchet_send_count() != 16757.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_noise_is_transport() and 0xFFFF) != 31681) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_ratchet_session_watermark() != 58900.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_noise_read_message() and 0xFFFF) != 4243) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_ratchet_snapshot_watermark() != 42699.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_noise_write_message() and 0xFFFF) != 54038) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_ratchet_synchronize_packet() != 44601.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_noise_xxhfs_new() and 0xFFFF) != 28986) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_ratchet_synchronize_packet_binary() != 19114.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_quic_bridge_touch() and 0xFFFF) != 64580) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_session_derivation_salt() != 59222.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_quic_close() and 0xFFFF) != 18902) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_session_key_create() != 40835.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_quic_close_peer() and 0xFFFF) != 52918) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_session_key_decrypt() != 6625.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_quic_is_connected() and 0xFFFF) != 57106) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_session_key_destroy() != 6477.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_quic_note_peer_candidate_address() and 0xFFFF) != 42534) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_session_key_destroy_all() != 57067.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_quic_recent_events() and 0xFFFF) != 36432) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_session_key_encrypt() != 59471.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_quic_record_decrypt_outcome() and 0xFFFF) != 49490) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_session_key_hash() != 47805.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_quic_registered_peers() and 0xFFFF) != 854) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_session_key_pin() != 24021.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_quic_send_and_recv() and 0xFFFF) != 8245) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_session_key_unpin() != 693.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_quic_send_and_recv_to() and 0xFFFF) != 28243) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_toggle_flight_data_recorder() != 35988.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_tor_shield_active() and 0xFFFF) != 4696) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_trigger_panic_hardware_wipe() != 51324.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_tor_shield_start() and 0xFFFF) != 27472) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_verify_mldsa_signature() != 34450.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_tor_shield_stop() and 0xFFFF) != 18346) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_core_crypto_checksum_func_verify_path_response_token() != 31779.toShort()) {
+    if ((lib.uniffi_core_crypto_checksum_func_create_hardware_command_packet() and 0xFFFF) != 2177) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_core_crypto_checksum_func_create_notification_action_packet() and 0xFFFF) != 25218) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_core_crypto_checksum_func_create_notification_packet() and 0xFFFF) != 28187) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_core_crypto_checksum_func_create_outbound_sms_packet() and 0xFFFF) != 34899) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_core_crypto_checksum_func_create_sms_packet() and 0xFFFF) != 20217) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_core_crypto_checksum_func_generate_pairing_config() and 0xFFFF) != 64163) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_core_crypto_checksum_func_generate_path_challenge_tokens() and 0xFFFF) != 56208) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_core_crypto_checksum_func_generate_sas_code() and 0xFFFF) != 19420) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_core_crypto_checksum_func_verify_path_response_token() and 0xFFFF) != 3630) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+}
+
+/**
+ * @suppress
+ */
+public fun uniffiEnsureInitialized() {
+    // Call arbitrary methods on IntegrityCheckingUniffiLib and UniffiLib to ensure that
+    // their init blocks run. This ensures initialization across crates works as expected.
+    IntegrityCheckingUniffiLib.ensureInitialized()
+    UniffiLib.ensureInitialized()
 }
 
 // Async support
@@ -1639,8 +1547,33 @@ interface Disposable {
     fun destroy()
     companion object {
         fun destroy(vararg args: Any?) {
-            args.filterIsInstance<Disposable>()
-                .forEach(Disposable::destroy)
+            for (arg in args) {
+                when (arg) {
+                    is Disposable -> arg.destroy()
+                    is ArrayList<*> -> {
+                        for (idx in arg.indices) {
+                            val element = arg[idx]
+                            if (element is Disposable) {
+                                element.destroy()
+                            }
+                        }
+                    }
+                    is Map<*, *> -> {
+                        for (element in arg.values) {
+                            if (element is Disposable) {
+                                element.destroy()
+                            }
+                        }
+                    }
+                    is Iterable<*> -> {
+                        for (element in arg) {
+                            if (element is Disposable) {
+                                element.destroy()
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -1661,17 +1594,32 @@ inline fun <T : Disposable?, R> T.use(block: (T) -> R) =
     }
 
 /** 
+ * Placeholder object used to signal that we're constructing an interface with a FFI handle.
+ *
+ * This is the first argument for interface constructors that input a raw handle. It exists is that
+ * so we can avoid signature conflicts when an interface has a regular constructor than inputs a
+ * Long.
+ *
+ * @suppress
+ * */
+object UniffiWithHandle
+
+/** 
  * Used to instantiate an interface without an actual pointer, for fakes in tests, mostly.
  *
  * @suppress
  * */
-object NoPointer
+object NoHandle
 
 /**
  * @suppress
  */
 public object FfiConverterUByte: FfiConverter<UByte, Byte> {
     override fun lift(value: Byte): UByte {
+        return value.toUByte()
+    }
+
+    fun lift(value: Int): UByte {
         return value.toUByte()
     }
 
@@ -1695,6 +1643,10 @@ public object FfiConverterUByte: FfiConverter<UByte, Byte> {
  */
 public object FfiConverterUShort: FfiConverter<UShort, Short> {
     override fun lift(value: Short): UShort {
+        return value.toUShort()
+    }
+
+    fun lift(value: Int): UShort {
         return value.toUShort()
     }
 
@@ -1883,53 +1835,26 @@ public object FfiConverterByteArray: FfiConverterRustBuffer<ByteArray> {
 
 
 
-/**
- * A generated per-install client identity certificate (audit finding #8).
- * `cert_der`/`key_der` are DER-encoded; `sha256_hex` is the cert fingerprint
- * the server pins during pairing.
- */
-data class ClientIdentityCert (
-    var `certDer`: kotlin.ByteArray, 
-    var `keyDer`: kotlin.ByteArray, 
-    var `sha256Hex`: kotlin.String
-) {
-    
-    companion object
-}
-
-/**
- * @suppress
- */
-public object FfiConverterTypeClientIdentityCert: FfiConverterRustBuffer<ClientIdentityCert> {
-    override fun read(buf: ByteBuffer): ClientIdentityCert {
-        return ClientIdentityCert(
-            FfiConverterByteArray.read(buf),
-            FfiConverterByteArray.read(buf),
-            FfiConverterString.read(buf),
-        )
-    }
-
-    override fun allocationSize(value: ClientIdentityCert) = (
-            FfiConverterByteArray.allocationSize(value.`certDer`) +
-            FfiConverterByteArray.allocationSize(value.`keyDer`) +
-            FfiConverterString.allocationSize(value.`sha256Hex`)
-    )
-
-    override fun write(value: ClientIdentityCert, buf: ByteBuffer) {
-            FfiConverterByteArray.write(value.`certDer`, buf)
-            FfiConverterByteArray.write(value.`keyDer`, buf)
-            FfiConverterString.write(value.`sha256Hex`, buf)
-    }
-}
-
-
-
 data class ConnectionInfo (
-    var `activeTier`: kotlin.UInt, 
-    var `activePathDescription`: kotlin.String, 
-    var `latencyMs`: kotlin.Double, 
-    var `publicEndpoint`: kotlin.String
-) {
+    var `isDirectIp`: kotlin.Boolean
+    , 
+    var `isRelay`: kotlin.Boolean
+    , 
+    var `torShieldActive`: kotlin.Boolean
+    , 
+    var `activePathDescription`: kotlin.String
+    , 
+    var `latencyMs`: kotlin.Double
+    , 
+    var `endpointId`: kotlin.String
+    , 
+    var `relayUrl`: kotlin.String
+    
+){
+    
+
+    
+
     
     companion object
 }
@@ -1940,34 +1865,90 @@ data class ConnectionInfo (
 public object FfiConverterTypeConnectionInfo: FfiConverterRustBuffer<ConnectionInfo> {
     override fun read(buf: ByteBuffer): ConnectionInfo {
         return ConnectionInfo(
-            FfiConverterUInt.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
             FfiConverterString.read(buf),
             FfiConverterDouble.read(buf),
+            FfiConverterString.read(buf),
             FfiConverterString.read(buf),
         )
     }
 
     override fun allocationSize(value: ConnectionInfo) = (
-            FfiConverterUInt.allocationSize(value.`activeTier`) +
+            FfiConverterBoolean.allocationSize(value.`isDirectIp`) +
+            FfiConverterBoolean.allocationSize(value.`isRelay`) +
+            FfiConverterBoolean.allocationSize(value.`torShieldActive`) +
             FfiConverterString.allocationSize(value.`activePathDescription`) +
             FfiConverterDouble.allocationSize(value.`latencyMs`) +
-            FfiConverterString.allocationSize(value.`publicEndpoint`)
+            FfiConverterString.allocationSize(value.`endpointId`) +
+            FfiConverterString.allocationSize(value.`relayUrl`)
     )
 
     override fun write(value: ConnectionInfo, buf: ByteBuffer) {
-            FfiConverterUInt.write(value.`activeTier`, buf)
+            FfiConverterBoolean.write(value.`isDirectIp`, buf)
+            FfiConverterBoolean.write(value.`isRelay`, buf)
+            FfiConverterBoolean.write(value.`torShieldActive`, buf)
             FfiConverterString.write(value.`activePathDescription`, buf)
             FfiConverterDouble.write(value.`latencyMs`, buf)
-            FfiConverterString.write(value.`publicEndpoint`, buf)
+            FfiConverterString.write(value.`endpointId`, buf)
+            FfiConverterString.write(value.`relayUrl`, buf)
+    }
+}
+
+
+
+/**
+ * Peer candidate discovered via hardened on-demand mDNS (`_kyberpipe._udp.local.`).
+ */
+data class DiscoveredLanPeer (
+    var `addr`: kotlin.String
+    , 
+    var `token`: kotlin.String
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeDiscoveredLanPeer: FfiConverterRustBuffer<DiscoveredLanPeer> {
+    override fun read(buf: ByteBuffer): DiscoveredLanPeer {
+        return DiscoveredLanPeer(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: DiscoveredLanPeer) = (
+            FfiConverterString.allocationSize(value.`addr`) +
+            FfiConverterString.allocationSize(value.`token`)
+    )
+
+    override fun write(value: DiscoveredLanPeer, buf: ByteBuffer) {
+            FfiConverterString.write(value.`addr`, buf)
+            FfiConverterString.write(value.`token`, buf)
     }
 }
 
 
 
 data class EncryptedPayload (
-    var `nonce`: kotlin.ByteArray, 
+    var `nonce`: kotlin.ByteArray
+    , 
     var `ciphertext`: kotlin.ByteArray
-) {
+    
+){
+    
+
+    
+
     
     companion object
 }
@@ -1996,15 +1977,67 @@ public object FfiConverterTypeEncryptedPayload: FfiConverterRustBuffer<Encrypted
 
 
 
+/**
+ * Persistent `iroh` node cryptographic identity (`Ed25519` 32-byte seed -> `EndpointId`).
+ */
+data class MeshIdentity (
+    var `endpointId`: kotlin.String
+    , 
+    var `secretKeyHex`: kotlin.String
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeMeshIdentity: FfiConverterRustBuffer<MeshIdentity> {
+    override fun read(buf: ByteBuffer): MeshIdentity {
+        return MeshIdentity(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: MeshIdentity) = (
+            FfiConverterString.allocationSize(value.`endpointId`) +
+            FfiConverterString.allocationSize(value.`secretKeyHex`)
+    )
+
+    override fun write(value: MeshIdentity, buf: ByteBuffer) {
+            FfiConverterString.write(value.`endpointId`, buf)
+            FfiConverterString.write(value.`secretKeyHex`, buf)
+    }
+}
+
+
+
 data class PairingConfig (
-    var `hostIdentityPkHex`: kotlin.String, 
-    var `localIp`: kotlin.String, 
-    var `wifiDirectMac`: kotlin.String, 
-    var `p2pIp`: kotlin.String, 
-    var `wireguardPkHex`: kotlin.String, 
-    var `stunEndpoint`: kotlin.String, 
+    var `hostIdentityPkHex`: kotlin.String
+    , 
+    var `hostX25519PkHex`: kotlin.String
+    , 
+    var `endpointId`: kotlin.String
+    , 
+    var `relayUrl`: kotlin.String
+    , 
+    var `localIp`: kotlin.String
+    , 
+    var `directPort`: kotlin.UShort
+    , 
     var `pairingNonceHex`: kotlin.String
-) {
+    
+){
+    
+
+    
+
     
     companion object
 }
@@ -2020,28 +2053,28 @@ public object FfiConverterTypePairingConfig: FfiConverterRustBuffer<PairingConfi
             FfiConverterString.read(buf),
             FfiConverterString.read(buf),
             FfiConverterString.read(buf),
-            FfiConverterString.read(buf),
+            FfiConverterUShort.read(buf),
             FfiConverterString.read(buf),
         )
     }
 
     override fun allocationSize(value: PairingConfig) = (
             FfiConverterString.allocationSize(value.`hostIdentityPkHex`) +
+            FfiConverterString.allocationSize(value.`hostX25519PkHex`) +
+            FfiConverterString.allocationSize(value.`endpointId`) +
+            FfiConverterString.allocationSize(value.`relayUrl`) +
             FfiConverterString.allocationSize(value.`localIp`) +
-            FfiConverterString.allocationSize(value.`wifiDirectMac`) +
-            FfiConverterString.allocationSize(value.`p2pIp`) +
-            FfiConverterString.allocationSize(value.`wireguardPkHex`) +
-            FfiConverterString.allocationSize(value.`stunEndpoint`) +
+            FfiConverterUShort.allocationSize(value.`directPort`) +
             FfiConverterString.allocationSize(value.`pairingNonceHex`)
     )
 
     override fun write(value: PairingConfig, buf: ByteBuffer) {
             FfiConverterString.write(value.`hostIdentityPkHex`, buf)
+            FfiConverterString.write(value.`hostX25519PkHex`, buf)
+            FfiConverterString.write(value.`endpointId`, buf)
+            FfiConverterString.write(value.`relayUrl`, buf)
             FfiConverterString.write(value.`localIp`, buf)
-            FfiConverterString.write(value.`wifiDirectMac`, buf)
-            FfiConverterString.write(value.`p2pIp`, buf)
-            FfiConverterString.write(value.`wireguardPkHex`, buf)
-            FfiConverterString.write(value.`stunEndpoint`, buf)
+            FfiConverterUShort.write(value.`directPort`, buf)
             FfiConverterString.write(value.`pairingNonceHex`, buf)
     }
 }
@@ -2049,9 +2082,15 @@ public object FfiConverterTypePairingConfig: FfiConverterRustBuffer<PairingConfi
 
 
 data class PathChallengeResult (
-    var `challengeToken`: kotlin.String, 
+    var `challengeToken`: kotlin.String
+    , 
     var `expectedResponse`: kotlin.String
-) {
+    
+){
+    
+
+    
+
     
     companion object
 }
@@ -2087,9 +2126,15 @@ public object FfiConverterTypePathChallengeResult: FfiConverterRustBuffer<PathCh
  * boundary.
  */
 data class PqKemHandleResponse (
-    var `handle`: kotlin.ULong, 
+    var `handle`: kotlin.ULong
+    , 
     var `ciphertext`: kotlin.ByteArray
-) {
+    
+){
+    
+
+    
+
     
     companion object
 }
@@ -2119,9 +2164,15 @@ public object FfiConverterTypePqKemHandleResponse: FfiConverterRustBuffer<PqKemH
 
 
 data class PqKemResponse (
-    var `ciphertext`: kotlin.ByteArray, 
+    var `ciphertext`: kotlin.ByteArray
+    , 
     var `sharedSecret`: kotlin.ByteArray
-) {
+    
+){
+    
+
+    
+
     
     companion object
 }
@@ -2151,11 +2202,19 @@ public object FfiConverterTypePqKemResponse: FfiConverterRustBuffer<PqKemRespons
 
 
 data class PqKeyPair (
-    var `x25519Pk`: kotlin.ByteArray, 
-    var `x25519Sk`: kotlin.ByteArray, 
-    var `mlkemPk`: kotlin.ByteArray, 
+    var `x25519Pk`: kotlin.ByteArray
+    , 
+    var `x25519Sk`: kotlin.ByteArray
+    , 
+    var `mlkemPk`: kotlin.ByteArray
+    , 
     var `mlkemSk`: kotlin.ByteArray
-) {
+    
+){
+    
+
+    
+
     
     companion object
 }
@@ -2197,9 +2256,15 @@ public object FfiConverterTypePqKeyPair: FfiConverterRustBuffer<PqKeyPair> {
  * handler reads the private halves from Rust state.
  */
 data class PqPairingPublic (
-    var `x25519PkHex`: kotlin.String, 
+    var `x25519PkHex`: kotlin.String
+    , 
     var `mlkemPkHex`: kotlin.String
-) {
+    
+){
+    
+
+    
+
     
     companion object
 }
@@ -2243,15 +2308,24 @@ public object FfiConverterTypePqPairingPublic: FfiConverterRustBuffer<PqPairingP
  * decode) pair exists: the binary TLV.
  */
 data class RatchetEncryptedMessage (
-    var `nonce`: kotlin.ByteArray, 
-    var `ciphertext`: kotlin.ByteArray, 
+    var `nonce`: kotlin.ByteArray
+    , 
+    var `ciphertext`: kotlin.ByteArray
+    , 
     /**
      * If Some, this message includes a new ephemeral public key for DH ratchet re-key
      */
-    var `rekeyX25519Pk`: kotlin.ByteArray?, 
-    var `rekeyMlkemPk`: kotlin.ByteArray?, 
+    var `rekeyX25519Pk`: kotlin.ByteArray?
+    , 
+    var `rekeyMlkemPk`: kotlin.ByteArray?
+    , 
     var `rekeyCiphertext`: kotlin.ByteArray?
-) {
+    
+){
+    
+
+    
+
     
     companion object
 }
@@ -2313,11 +2387,19 @@ public object FfiConverterTypeRatchetEncryptedMessage: FfiConverterRustBuffer<Ra
  * at least as advanced as the live session in EVERY component.
  */
 data class RatchetWatermark (
-    var `pairingEpoch`: kotlin.ULong, 
-    var `ratchetGeneration`: kotlin.UInt, 
-    var `sendMessageCount`: kotlin.ULong, 
+    var `pairingEpoch`: kotlin.ULong
+    , 
+    var `ratchetGeneration`: kotlin.UInt
+    , 
+    var `sendMessageCount`: kotlin.ULong
+    , 
     var `recvMessageCount`: kotlin.ULong
-) {
+    
+){
+    
+
+    
+
     
     companion object
 }
@@ -2454,6 +2536,25 @@ sealed class KyberException: kotlin.Exception() {
             get() = "expected=${ `expected` }, got=${ `got` }"
     }
     
+    /**
+     * AUDIT F4: a message carrying a rekey payload was routed through the
+     * NON-rekey-aware decrypt entry point. The carrier is AEAD-bound to its
+     * rekey parameters (empty-AAD decryption cannot authenticate), so
+     * routing it through the plain path silently drops the peer's rekey
+     * proposal — the distinct error makes the misrouting loud instead of a
+     * confusing "decryption failed".
+     */
+    class CarrierMisrouted(
+        
+        val v1: kotlin.String
+        ) : KyberException() {
+        override val message
+            get() = "v1=${ v1 }"
+    }
+    
+
+    
+
 
     companion object ErrorHandler : UniffiRustCallStatusErrorHandler<KyberException> {
         override fun lift(error_buf: RustBuffer.ByValue): KyberException = FfiConverterTypeKyberError.lift(error_buf)
@@ -2503,6 +2604,9 @@ public object FfiConverterTypeKyberError : FfiConverterRustBuffer<KyberException
             11 -> KyberException.InvalidKeyLength(
                 FfiConverterULong.read(buf),
                 FfiConverterULong.read(buf),
+                )
+            12 -> KyberException.CarrierMisrouted(
+                FfiConverterString.read(buf),
                 )
             else -> throw RuntimeException("invalid error enum value, something is very wrong!!")
         }
@@ -2566,6 +2670,11 @@ public object FfiConverterTypeKyberError : FfiConverterRustBuffer<KyberException
                 + FfiConverterULong.allocationSize(value.`expected`)
                 + FfiConverterULong.allocationSize(value.`got`)
             )
+            is KyberException.CarrierMisrouted -> (
+                // Add the size for the Int that specifies the variant plus the size needed for all fields
+                4UL
+                + FfiConverterString.allocationSize(value.v1)
+            )
         }
     }
 
@@ -2625,6 +2734,11 @@ public object FfiConverterTypeKyberError : FfiConverterRustBuffer<KyberException
                 buf.putInt(11)
                 FfiConverterULong.write(value.`expected`, buf)
                 FfiConverterULong.write(value.`got`, buf)
+                Unit
+            }
+            is KyberException.CarrierMisrouted -> {
+                buf.putInt(12)
+                FfiConverterString.write(value.v1, buf)
                 Unit
             }
         }.let { /* this makes the `when` an expression, which ensures it is exhaustive */ }
@@ -2879,76 +2993,515 @@ public object FfiConverterSequenceString: FfiConverterRustBuffer<List<kotlin.Str
         }
     }
 }
-        /**
-         * Zeroize and clear the process-global pairing keypair registry (audit
-         * KYP-2026-02 #15). The registry is the documented source of truth for the
-         * pairing handler's private halves; without this, the private halves survived
-         * `session_key_destroy_all` / `ratchet_clear_all_sessions` on the documented
-         * API path. Wired into the desktop self-destruct, the unpair paths, and kept
-         * as the panic-hook backstop via `zeroize_process_key_registry`.
-         */ fun `clearPqPairingRegistry`()
-        = 
-    uniffiRustCall() { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_clear_pq_pairing_registry(
-        _status)
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeDiscoveredLanPeer: FfiConverterRustBuffer<List<DiscoveredLanPeer>> {
+    override fun read(buf: ByteBuffer): List<DiscoveredLanPeer> {
+        val len = buf.getInt()
+        return List<DiscoveredLanPeer>(len) {
+            FfiConverterTypeDiscoveredLanPeer.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<DiscoveredLanPeer>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeDiscoveredLanPeer.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<DiscoveredLanPeer>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeDiscoveredLanPeer.write(it, buf)
+        }
+    }
 }
+    @Throws(KyberException::class) fun `generateRekeyAckMessage`(`peerIdentity`: kotlin.String, `seq`: kotlin.ULong): RatchetEncryptedMessage {
+            return FfiConverterTypeRatchetEncryptedMessage.lift(
+    uniffiRustCallWithError(KyberException) { _status ->
+    UniffiLib.uniffi_core_crypto_fn_func_generate_rekey_ack_message(
     
+        
+        FfiConverterString.lower(`peerIdentity`),
+        FfiConverterULong.lower(`seq`),_status)
+}
+    )
+    }
     
- fun `computeSha256`(`data`: kotlin.ByteArray): kotlin.String {
+
+        /**
+         * THE shared hex→bytes codec (AUDIT #12). Mirrors [`hex_encode`].
+         */
+    @Throws(KyberException::class) fun `hexDecode`(`encoded`: kotlin.String): kotlin.ByteArray {
+            return FfiConverterByteArray.lift(
+    uniffiRustCallWithError(KyberException) { _status ->
+    UniffiLib.uniffi_core_crypto_fn_func_hex_decode(
+    
+        
+        FfiConverterString.lower(`encoded`),_status)
+}
+    )
+    }
+    
+
+        /**
+         * THE shared byte→hex codec (AUDIT #12). One encode/decode pair, exposed via
+         * UniFFI so BOTH platforms serialize wire fields identically. The Android app
+         * previously hand-rolled `joinToString { "%02x".format(it) }` for the pairing
+         * KEM ciphertext while the desktop used the Rust `hex` crate — two
+         * independent implementations of the same serialization is exactly the drift
+         * surface the binary-TLV mandate was meant to eliminate (a future contributor
+         * "fixing" one side's encoding silently corrupts the other). Round-tripping
+         * every wire field through this codec (see the desktop wire-format conformance
+         * test) makes the encoding a single source of truth.
+         */ fun `hexEncode`(`data`: kotlin.ByteArray): kotlin.String {
             return FfiConverterString.lift(
     uniffiRustCall() { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_compute_sha256(
+    UniffiLib.uniffi_core_crypto_fn_func_hex_encode(
+    
+        
         FfiConverterByteArray.lower(`data`),_status)
 }
     )
     }
     
 
-    @Throws(KyberException::class) fun `createHardwareCommandPacket`(`commandType`: kotlin.String, `payloadJson`: kotlin.String, `timestamp`: kotlin.ULong): kotlin.String {
-            return FfiConverterString.lift(
-    uniffiRustCallWithError(KyberException) { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_create_hardware_command_packet(
-        FfiConverterString.lower(`commandType`),FfiConverterString.lower(`payloadJson`),FfiConverterULong.lower(`timestamp`),_status)
+        /**
+         * Shared wire frame size bound (AUDIT P1-1): exported through UniFFI so the
+         * Android companion enforces the exact same cap as the desktop producer.
+         */ fun `maxMessageSize`(): kotlin.ULong {
+            return FfiConverterULong.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_core_crypto_fn_func_max_message_size(
+    
+        _status)
 }
     )
     }
     
 
-    @Throws(KyberException::class) fun `createNotificationActionPacket`(`sbnKey`: kotlin.String, `actionIndex`: kotlin.UInt, `actionTitle`: kotlin.String, `timestamp`: kotlin.ULong): kotlin.String {
-            return FfiConverterString.lift(
-    uniffiRustCallWithError(KyberException) { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_create_notification_action_packet(
-        FfiConverterString.lower(`sbnKey`),FfiConverterUInt.lower(`actionIndex`),FfiConverterString.lower(`actionTitle`),FfiConverterULong.lower(`timestamp`),_status)
+        /**
+         * Bump the pairing epoch of the live session for a peer (audit finding #2).
+         * Called by the Android app immediately after a RE-PAIR so a stale
+         * pre-re-pair snapshot on disk can be recognized as cross-epoch and refused
+         * by `ratchet_import_session`. Returns the new epoch, or None when no live
+         * session exists.
+         */ fun `ratchetBumpPairingEpoch`(`peerIdentity`: kotlin.String): kotlin.ULong? {
+            return FfiConverterOptionalULong.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_core_crypto_fn_func_ratchet_bump_pairing_epoch(
+    
+        
+        FfiConverterString.lower(`peerIdentity`),_status)
+}
+    )
+    }
+    
+ fun `ratchetClearAllSessions`()
+        = 
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_core_crypto_fn_func_ratchet_clear_all_sessions(
+    
+        _status)
+}
+    
+    
+
+        /**
+         * Clear the pending RekeyAck carrier — called after a poll response carrying
+         * the peeked ack has been successfully written (audit finding #6).
+         */ fun `ratchetConsumeRekeyAck`(`peerIdentity`: kotlin.String): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_core_crypto_fn_func_ratchet_consume_rekey_ack(
+    
+        
+        FfiConverterString.lower(`peerIdentity`),_status)
 }
     )
     }
     
 
-    @Throws(KyberException::class) fun `createNotificationPacket`(`title`: kotlin.String, `text`: kotlin.String, `appPackage`: kotlin.String, `timestamp`: kotlin.ULong): kotlin.String {
-            return FfiConverterString.lift(
+        /**
+         * Decrypt a ratchet message from a BINARY TLV frame, rekey-aware (audit
+         * finding #12). Handles the same rekey payloads as the hex path.
+         */
+    @Throws(KyberException::class) fun `ratchetDecryptMessageBinary`(`peerIdentity`: kotlin.String, `data`: kotlin.ByteArray): kotlin.ByteArray {
+            return FfiConverterByteArray.lift(
     uniffiRustCallWithError(KyberException) { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_create_notification_packet(
-        FfiConverterString.lower(`title`),FfiConverterString.lower(`text`),FfiConverterString.lower(`appPackage`),FfiConverterULong.lower(`timestamp`),_status)
+    UniffiLib.uniffi_core_crypto_fn_func_ratchet_decrypt_message_binary(
+    
+        
+        FfiConverterString.lower(`peerIdentity`),
+        FfiConverterByteArray.lower(`data`),_status)
 }
     )
     }
     
 
-    @Throws(KyberException::class) fun `createOutboundSmsPacket`(`recipient`: kotlin.String, `body`: kotlin.String, `timestamp`: kotlin.ULong): kotlin.String {
-            return FfiConverterString.lift(
+        /**
+         * AUDIT #13: the NON-rekey-aware decrypt surface is REMOVED from the UniFFI
+         * surface entirely (previously `ratchet_decrypt_message`). It was a footgun —
+         * it accepted only (nonce, ciphertext), so a message carrying a rekey payload
+         * (every `rekey_interval`-th message) is AEAD-bound to that payload and
+         * CANNOT be decrypted with an empty AAD; a misrouting caller silently dropped
+         * every carrier, never derived the peer's proposal, never ACKed, and stalled
+         * the peer's rekey. The rekey-aware binary dispatcher
+         * [`ratchet_decrypt_message_binary`] is now the ONLY inbound decrypt path —
+         * the footgun cannot be re-introduced by a future caller, because the type-
+         * level surface no longer exists. (The internal `ratchet_decrypt_message_impl`
+         * remains for tests/back-compat inside the crate.)
+         */
+    @Throws(KyberException::class) fun `ratchetDecryptWithRekeyMessage`(`peerIdentity`: kotlin.String, `nonce`: kotlin.ByteArray, `ciphertext`: kotlin.ByteArray, `rekeyCiphertext`: kotlin.ByteArray?, `rekeyX25519Pk`: kotlin.ByteArray?, `rekeyMlkemPk`: kotlin.ByteArray?): kotlin.ByteArray {
+            return FfiConverterByteArray.lift(
     uniffiRustCallWithError(KyberException) { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_create_outbound_sms_packet(
-        FfiConverterString.lower(`recipient`),FfiConverterString.lower(`body`),FfiConverterULong.lower(`timestamp`),_status)
+    UniffiLib.uniffi_core_crypto_fn_func_ratchet_decrypt_with_rekey_message(
+    
+        
+        FfiConverterString.lower(`peerIdentity`),
+        FfiConverterByteArray.lower(`nonce`),
+        FfiConverterByteArray.lower(`ciphertext`),
+        FfiConverterOptionalByteArray.lower(`rekeyCiphertext`),
+        FfiConverterOptionalByteArray.lower(`rekeyX25519Pk`),
+        FfiConverterOptionalByteArray.lower(`rekeyMlkemPk`),_status)
 }
     )
     }
     
 
-    @Throws(KyberException::class) fun `createSmsPacket`(`sender`: kotlin.String, `body`: kotlin.String, `timestamp`: kotlin.ULong): kotlin.String {
-            return FfiConverterString.lift(
+    @Throws(KyberException::class) fun `ratchetEncryptMessage`(`peerIdentity`: kotlin.String, `plaintext`: kotlin.ByteArray): RatchetEncryptedMessage {
+            return FfiConverterTypeRatchetEncryptedMessage.lift(
     uniffiRustCallWithError(KyberException) { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_create_sms_packet(
-        FfiConverterString.lower(`sender`),FfiConverterString.lower(`body`),FfiConverterULong.lower(`timestamp`),_status)
+    UniffiLib.uniffi_core_crypto_fn_func_ratchet_encrypt_message(
+    
+        
+        FfiConverterString.lower(`peerIdentity`),
+        FfiConverterByteArray.lower(`plaintext`),_status)
+}
+    )
+    }
+    
+
+        /**
+         * Encrypt a plaintext and return the ratchet message as a BINARY TLV frame
+         * (audit finding #12). The binary framing is the single cross-platform
+         * serialization contract — no hex-in-JSON drift surface and ~2x smaller than
+         * hex-encoded fields.
+         */
+    @Throws(KyberException::class) fun `ratchetEncryptMessageBinary`(`peerIdentity`: kotlin.String, `plaintext`: kotlin.ByteArray): kotlin.ByteArray {
+            return FfiConverterByteArray.lift(
+    uniffiRustCallWithError(KyberException) { _status ->
+    UniffiLib.uniffi_core_crypto_fn_func_ratchet_encrypt_message_binary(
+    
+        
+        FfiConverterString.lower(`peerIdentity`),
+        FfiConverterByteArray.lower(`plaintext`),_status)
+}
+    )
+    }
+    
+
+        /**
+         * Export a ratchet session as a serialized snapshot (JSON bytes) for
+         * encrypted persistence. Returns None if no session exists for the peer.
+         */
+    @Throws(KyberException::class) fun `ratchetExportSession`(`peerIdentity`: kotlin.String): kotlin.ByteArray? {
+            return FfiConverterOptionalByteArray.lift(
+    uniffiRustCallWithError(KyberException) { _status ->
+    UniffiLib.uniffi_core_crypto_fn_func_ratchet_export_session(
+    
+        
+        FfiConverterString.lower(`peerIdentity`),_status)
+}
+    )
+    }
+    
+
+        /**
+         * Export a ratchet session and AEAD-wrap the serialized snapshot INSIDE Rust
+         * (audit finding #5). Returns an `EncryptedPayload` — the raw serialized
+         * state NEVER crosses the UniFFI boundary as plaintext, so no complete
+         * session key material ever sits on the JVM heap. `wrap_key` is the caller's
+         * at-rest wrap key (32 bytes, caller-owned by design). The Android app uses
+         * this for its per-poll snapshot persistence instead of the raw export + JVM
+         * Base64 + re-entry dance.
+         */
+    @Throws(KyberException::class) fun `ratchetExportSessionWrapped`(`peerIdentity`: kotlin.String, `wrapKey`: kotlin.ByteArray): EncryptedPayload? {
+            return FfiConverterOptionalTypeEncryptedPayload.lift(
+    uniffiRustCallWithError(KyberException) { _status ->
+    UniffiLib.uniffi_core_crypto_fn_func_ratchet_export_session_wrapped(
+    
+        
+        FfiConverterString.lower(`peerIdentity`),
+        FfiConverterByteArray.lower(`wrapKey`),_status)
+}
+    )
+    }
+    
+
+        /**
+         * Take the pending RekeyAck carrier seq (if any) and produce the encrypted
+         * ACK message to send back to the peer. Returns None when no ACK is pending.
+         */
+    @Throws(KyberException::class) fun `ratchetGenerateRekeyAck`(`peerIdentity`: kotlin.String): RatchetEncryptedMessage? {
+            return FfiConverterOptionalTypeRatchetEncryptedMessage.lift(
+    uniffiRustCallWithError(KyberException) { _status ->
+    UniffiLib.uniffi_core_crypto_fn_func_ratchet_generate_rekey_ack(
+    
+        
+        FfiConverterString.lower(`peerIdentity`),_status)
+}
+    )
+    }
+    
+
+        /**
+         * Take the pending RekeyAck carrier seq and produce the encrypted ACK as a
+         * BINARY TLV (audit finding #12), consuming the carrier in the same session
+         * lock. This is the phone's outbound RekeyAck channel: the phone attaches the
+         * returned TLV to its next poll request so the desktop can commit its
+         * outgoing proposal (audit finding #1 — the missing phone→desktop ack).
+         */
+    @Throws(KyberException::class) fun `ratchetGenerateRekeyAckBinary`(`peerIdentity`: kotlin.String): kotlin.ByteArray? {
+            return FfiConverterOptionalByteArray.lift(
+    uniffiRustCallWithError(KyberException) { _status ->
+    UniffiLib.uniffi_core_crypto_fn_func_ratchet_generate_rekey_ack_binary(
+    
+        
+        FfiConverterString.lower(`peerIdentity`),_status)
+}
+    )
+    }
+    
+
+        /**
+         * NON-CONSUMING variant of `ratchet_generate_rekey_ack_binary`: produces the
+         * ack TLV without clearing the pending carrier, so a poll response lost on
+         * the wire can be retried (audit finding #6). Callers MUST clear the carrier
+         * with `ratchet_consume_rekey_ack` only after the response is written.
+         */
+    @Throws(KyberException::class) fun `ratchetGenerateRekeyAckBinaryPeek`(`peerIdentity`: kotlin.String): kotlin.ByteArray? {
+            return FfiConverterOptionalByteArray.lift(
+    uniffiRustCallWithError(KyberException) { _status ->
+    UniffiLib.uniffi_core_crypto_fn_func_ratchet_generate_rekey_ack_binary_peek(
+    
+        
+        FfiConverterString.lower(`peerIdentity`),_status)
+}
+    )
+    }
+    
+
+        /**
+         * Restore a ratchet session from a previously exported (and decrypted)
+         * snapshot. Replaces any existing session for the peer.
+         */
+    @Throws(KyberException::class) fun `ratchetImportSession`(`peerIdentity`: kotlin.String, `data`: kotlin.ByteArray)
+        = 
+    uniffiRustCallWithError(KyberException) { _status ->
+    UniffiLib.uniffi_core_crypto_fn_func_ratchet_import_session(
+    
+        
+        FfiConverterString.lower(`peerIdentity`),
+        FfiConverterByteArray.lower(`data`),_status)
+}
+    
+    
+ fun `ratchetPeerIds`(): List<kotlin.String> {
+            return FfiConverterSequenceString.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_core_crypto_fn_func_ratchet_peer_ids(
+    
+        _status)
+}
+    )
+    }
+    
+
+    @Throws(KyberException::class) fun `ratchetProcessRekeyAck`(`peerIdentity`: kotlin.String, `seq`: kotlin.ULong): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    uniffiRustCallWithError(KyberException) { _status ->
+    UniffiLib.uniffi_core_crypto_fn_func_ratchet_process_rekey_ack(
+    
+        
+        FfiConverterString.lower(`peerIdentity`),
+        FfiConverterULong.lower(`seq`),_status)
+}
+    )
+    }
+    
+
+        /**
+         * Decrypt (rekey-aware) and process a peer's RekeyAck carried as a BINARY TLV
+         * (audit finding #12): commits the peer's ack of OUR outgoing proposal. The
+         * ack is decrypted rekey-aware because a ratchet message at a rekey boundary
+         * carries a rekey payload whose AEAD tag binds those fields (audit finding
+         * #3 — the non-rekey decrypt would drop it).
+         */
+    @Throws(KyberException::class) fun `ratchetProcessRekeyAckBinary`(`peerIdentity`: kotlin.String, `data`: kotlin.ByteArray): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    uniffiRustCallWithError(KyberException) { _status ->
+    UniffiLib.uniffi_core_crypto_fn_func_ratchet_process_rekey_ack_binary(
+    
+        
+        FfiConverterString.lower(`peerIdentity`),
+        FfiConverterByteArray.lower(`data`),_status)
+}
+    )
+    }
+    
+
+        /**
+         * Process a peer's encrypted Synchronize packet carried as a BINARY TLV:
+         * decrypts it rekey-aware (authenticating the sender and adopting any rekey
+         * payload the packet carried), verifies it is a `Synchronize`, and only then
+         * resyncs our receiving chain to the authenticated target. Returns the number
+         * of skipped messages. Refuses (rate-limited / pending rekey / budget
+         * exhausted) per the audit finding #4 hardening.
+         */
+    @Throws(KyberException::class) fun `ratchetProcessSynchronize`(`peerIdentity`: kotlin.String, `data`: kotlin.ByteArray): kotlin.ULong {
+            return FfiConverterULong.lift(
+    uniffiRustCallWithError(KyberException) { _status ->
+    UniffiLib.uniffi_core_crypto_fn_func_ratchet_process_synchronize(
+    
+        
+        FfiConverterString.lower(`peerIdentity`),
+        FfiConverterByteArray.lower(`data`),_status)
+}
+    )
+    }
+    
+
+        /**
+         * The receiver's current recv counter — used to build a Synchronize request
+         * when a gap exceeds max_skip.
+         */
+    @Throws(KyberException::class) fun `ratchetRecvCount`(`peerIdentity`: kotlin.String): kotlin.ULong {
+            return FfiConverterULong.lift(
+    uniffiRustCallWithError(KyberException) { _status ->
+    UniffiLib.uniffi_core_crypto_fn_func_ratchet_recv_count(
+    
+        
+        FfiConverterString.lower(`peerIdentity`),_status)
+}
+    )
+    }
+    
+ fun `ratchetRemoveSession`(`peerIdentity`: kotlin.String): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_core_crypto_fn_func_ratchet_remove_session(
+    
+        
+        FfiConverterString.lower(`peerIdentity`),_status)
+}
+    )
+    }
+    
+
+        /**
+         * The sender's current send counter — carried in every poll response so the
+         * peer can detect a receive-chain gap exceeding max_skip and resync (the
+         * Synchronize recovery path, audit finding #4).
+         */
+    @Throws(KyberException::class) fun `ratchetSendCount`(`peerIdentity`: kotlin.String): kotlin.ULong {
+            return FfiConverterULong.lift(
+    uniffiRustCallWithError(KyberException) { _status ->
+    UniffiLib.uniffi_core_crypto_fn_func_ratchet_send_count(
+    
+        
+        FfiConverterString.lower(`peerIdentity`),_status)
+}
+    )
+    }
+    
+
+        /**
+         * Live-session rollback watermark (audit finding #2 follow-up):
+         * `(pairing_epoch, ratchet_generation, send_message_count,
+         * recv_message_count)`. The Android snapshot-persistence path records this as
+         * its monotonic high-water mark so a later restore can refuse a rolled-back
+         * snapshot exactly like the desktop store does. Returns None when no session
+         * exists for the peer.
+         */
+    @Throws(KyberException::class) fun `ratchetSessionWatermark`(`peerIdentity`: kotlin.String): RatchetWatermark? {
+            return FfiConverterOptionalTypeRatchetWatermark.lift(
+    uniffiRustCallWithError(KyberException) { _status ->
+    UniffiLib.uniffi_core_crypto_fn_func_ratchet_session_watermark(
+    
+        
+        FfiConverterString.lower(`peerIdentity`),_status)
+}
+    )
+    }
+    
+
+        /**
+         * Parse the full 4-tuple rollback watermark out of a serialized ratchet
+         * snapshot (audit finding #2 follow-up). Used by the Android cold-start
+         * restore path (after unwrapping the snapshot) and by the desktop store's
+         * restore check — the field mapping lives in ONE registry function so no
+         * caller re-derives the watermark from a different set of fields. Returns
+         * None when the blob does not parse as a snapshot.
+         */
+    @Throws(KyberException::class) fun `ratchetSnapshotWatermark`(`data`: kotlin.ByteArray): RatchetWatermark? {
+            return FfiConverterOptionalTypeRatchetWatermark.lift(
+    uniffiRustCallWithError(KyberException) { _status ->
+    UniffiLib.uniffi_core_crypto_fn_func_ratchet_snapshot_watermark(
+    
+        
+        FfiConverterByteArray.lower(`data`),_status)
+}
+    )
+    }
+    
+
+        /**
+         * Build an encrypted `Synchronize` packet carrying our current send counter.
+         * The peer processes it via `ratchet_process_synchronize` — the ONLY path that
+         * honors a resync target (audit finding #4: the plaintext counter in the poll
+         * body is never acted on).
+         */
+    @Throws(KyberException::class) fun `ratchetSynchronizePacket`(`peerIdentity`: kotlin.String): RatchetEncryptedMessage {
+            return FfiConverterTypeRatchetEncryptedMessage.lift(
+    uniffiRustCallWithError(KyberException) { _status ->
+    UniffiLib.uniffi_core_crypto_fn_func_ratchet_synchronize_packet(
+    
+        
+        FfiConverterString.lower(`peerIdentity`),_status)
+}
+    )
+    }
+    
+
+        /**
+         * Binary-TLV variant of `ratchet_synchronize_packet` (audit finding #12):
+         * returns the full TLV framing including any rekey payload the packet carried,
+         * so the peer can process it rekey-aware via `ratchet_process_synchronize`.
+         */
+    @Throws(KyberException::class) fun `ratchetSynchronizePacketBinary`(`peerIdentity`: kotlin.String): kotlin.ByteArray {
+            return FfiConverterByteArray.lift(
+    uniffiRustCallWithError(KyberException) { _status ->
+    UniffiLib.uniffi_core_crypto_fn_func_ratchet_synchronize_packet_binary(
+    
+        
+        FfiConverterString.lower(`peerIdentity`),_status)
+}
+    )
+    }
+    
+ fun `computeSha256`(`data`: kotlin.ByteArray): kotlin.String {
+            return FfiConverterString.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_core_crypto_fn_func_compute_sha256(
+    
+        
+        FfiConverterByteArray.lower(`data`),_status)
 }
     )
     }
@@ -2962,8 +3515,11 @@ public object FfiConverterSequenceString: FfiConverterRustBuffer<List<kotlin.Str
     @Throws(KyberException::class) fun `decapsulatePqSecretHandle`(`ciphertext`: kotlin.ByteArray, `keypairHandle`: kotlin.ULong): kotlin.ULong {
             return FfiConverterULong.lift(
     uniffiRustCallWithError(KyberException) { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_decapsulate_pq_secret_handle(
-        FfiConverterByteArray.lower(`ciphertext`),FfiConverterULong.lower(`keypairHandle`),_status)
+    UniffiLib.uniffi_core_crypto_fn_func_decapsulate_pq_secret_handle(
+    
+        
+        FfiConverterByteArray.lower(`ciphertext`),
+        FfiConverterULong.lower(`keypairHandle`),_status)
 }
     )
     }
@@ -2972,8 +3528,12 @@ public object FfiConverterSequenceString: FfiConverterRustBuffer<List<kotlin.Str
     @Throws(KyberException::class) fun `decryptWithRawKey32`(`sessionKey`: kotlin.ByteArray, `nonce`: kotlin.ByteArray, `ciphertext`: kotlin.ByteArray): kotlin.ByteArray {
             return FfiConverterByteArray.lift(
     uniffiRustCallWithError(KyberException) { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_decrypt_with_raw_key_32(
-        FfiConverterByteArray.lower(`sessionKey`),FfiConverterByteArray.lower(`nonce`),FfiConverterByteArray.lower(`ciphertext`),_status)
+    UniffiLib.uniffi_core_crypto_fn_func_decrypt_with_raw_key_32(
+    
+        
+        FfiConverterByteArray.lower(`sessionKey`),
+        FfiConverterByteArray.lower(`nonce`),
+        FfiConverterByteArray.lower(`ciphertext`),_status)
 }
     )
     }
@@ -2986,7 +3546,9 @@ public object FfiConverterSequenceString: FfiConverterRustBuffer<List<kotlin.Str
     @Throws(KyberException::class) fun `deriveSessionKeyHandle`(`kemHandleId`: kotlin.ULong): kotlin.ULong {
             return FfiConverterULong.lift(
     uniffiRustCallWithError(KyberException) { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_derive_session_key_handle(
+    UniffiLib.uniffi_core_crypto_fn_func_derive_session_key_handle(
+    
+        
         FfiConverterULong.lower(`kemHandleId`),_status)
 }
     )
@@ -2998,7 +3560,8 @@ public object FfiConverterSequenceString: FfiConverterRustBuffer<List<kotlin.Str
          */ fun `destroyAllKemHandles`()
         = 
     uniffiRustCall() { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_destroy_all_kem_handles(
+    UniffiLib.uniffi_core_crypto_fn_func_destroy_all_kem_handles(
+    
         _status)
 }
     
@@ -3010,7 +3573,8 @@ public object FfiConverterSequenceString: FfiConverterRustBuffer<List<kotlin.Str
          */ fun `destroyAllPqKeypairHandles`()
         = 
     uniffiRustCall() { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_destroy_all_pq_keypair_handles(
+    UniffiLib.uniffi_core_crypto_fn_func_destroy_all_pq_keypair_handles(
+    
         _status)
 }
     
@@ -3021,7 +3585,9 @@ public object FfiConverterSequenceString: FfiConverterRustBuffer<List<kotlin.Str
          */ fun `destroyKemHandle`(`kemHandleId`: kotlin.ULong): kotlin.Boolean {
             return FfiConverterBoolean.lift(
     uniffiRustCall() { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_destroy_kem_handle(
+    UniffiLib.uniffi_core_crypto_fn_func_destroy_kem_handle(
+    
+        
         FfiConverterULong.lower(`kemHandleId`),_status)
 }
     )
@@ -3033,17 +3599,10 @@ public object FfiConverterSequenceString: FfiConverterRustBuffer<List<kotlin.Str
          */ fun `destroyPqKeypairHandle`(`handle`: kotlin.ULong): kotlin.Boolean {
             return FfiConverterBoolean.lift(
     uniffiRustCall() { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_destroy_pq_keypair_handle(
-        FfiConverterULong.lower(`handle`),_status)
-}
-    )
-    }
+    UniffiLib.uniffi_core_crypto_fn_func_destroy_pq_keypair_handle(
     
- fun `dumpFlightDataRecorder`(): kotlin.String {
-            return FfiConverterString.lift(
-    uniffiRustCall() { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_dump_flight_data_recorder(
-        _status)
+        
+        FfiConverterULong.lower(`handle`),_status)
 }
     )
     }
@@ -3069,8 +3628,11 @@ public object FfiConverterSequenceString: FfiConverterRustBuffer<List<kotlin.Str
     @Throws(KyberException::class) fun `encapsulatePqSecretHandle`(`peerX25519Pk`: kotlin.ByteArray, `peerMlkemPk`: kotlin.ByteArray): PqKemHandleResponse {
             return FfiConverterTypePqKemHandleResponse.lift(
     uniffiRustCallWithError(KyberException) { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_encapsulate_pq_secret_handle(
-        FfiConverterByteArray.lower(`peerX25519Pk`),FfiConverterByteArray.lower(`peerMlkemPk`),_status)
+    UniffiLib.uniffi_core_crypto_fn_func_encapsulate_pq_secret_handle(
+    
+        
+        FfiConverterByteArray.lower(`peerX25519Pk`),
+        FfiConverterByteArray.lower(`peerMlkemPk`),_status)
 }
     )
     }
@@ -3087,53 +3649,11 @@ public object FfiConverterSequenceString: FfiConverterRustBuffer<List<kotlin.Str
     @Throws(KyberException::class) fun `encryptWithRawKey32`(`sessionKey`: kotlin.ByteArray, `data`: kotlin.ByteArray): EncryptedPayload {
             return FfiConverterTypeEncryptedPayload.lift(
     uniffiRustCallWithError(KyberException) { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_encrypt_with_raw_key_32(
-        FfiConverterByteArray.lower(`sessionKey`),FfiConverterByteArray.lower(`data`),_status)
-}
-    )
-    }
+    UniffiLib.uniffi_core_crypto_fn_func_encrypt_with_raw_key_32(
     
- fun `evaluateConnectionHierarchy`(`wifiDirectActive`: kotlin.Boolean, `lanActive`: kotlin.Boolean, `publicEndpoint`: kotlin.String): ConnectionInfo {
-            return FfiConverterTypeConnectionInfo.lift(
-    uniffiRustCall() { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_evaluate_connection_hierarchy(
-        FfiConverterBoolean.lower(`wifiDirectActive`),FfiConverterBoolean.lower(`lanActive`),FfiConverterString.lower(`publicEndpoint`),_status)
-}
-    )
-    }
-    
-
-        /**
-         * Generate a per-install client identity certificate (DER cert + DER PKCS#8
-         * key). The Android companion persists these in a secure store and presents
-         * them on every post-pairing QUIC connection so the server authorizes by cert
-         * hash instead of IP (audit finding #8).
-         */
-    @Throws(KyberException::class) fun `generateClientIdentityCert`(): ClientIdentityCert {
-            return FfiConverterTypeClientIdentityCert.lift(
-    uniffiRustCallWithError(KyberException) { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_generate_client_identity_cert(
-        _status)
-}
-    )
-    }
-    
-
-    @Throws(KyberException::class) fun `generatePairingConfig`(`hostPkHex`: kotlin.String, `wireguardPkHex`: kotlin.String): PairingConfig {
-            return FfiConverterTypePairingConfig.lift(
-    uniffiRustCallWithError(KyberException) { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_generate_pairing_config(
-        FfiConverterString.lower(`hostPkHex`),FfiConverterString.lower(`wireguardPkHex`),_status)
-}
-    )
-    }
-    
-
-    @Throws(KyberException::class) fun `generatePathChallengeTokens`(`sessionKey`: kotlin.ByteArray): PathChallengeResult {
-            return FfiConverterTypePathChallengeResult.lift(
-    uniffiRustCallWithError(KyberException) { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_generate_path_challenge_tokens(
-        FfiConverterByteArray.lower(`sessionKey`),_status)
+        
+        FfiConverterByteArray.lower(`sessionKey`),
+        FfiConverterByteArray.lower(`data`),_status)
 }
     )
     }
@@ -3146,45 +3666,9 @@ public object FfiConverterSequenceString: FfiConverterRustBuffer<List<kotlin.Str
     @Throws(KyberException::class) fun `generatePqKeypairHandle`(): kotlin.ULong {
             return FfiConverterULong.lift(
     uniffiRustCallWithError(KyberException) { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_generate_pq_keypair_handle(
+    UniffiLib.uniffi_core_crypto_fn_func_generate_pq_keypair_handle(
+    
         _status)
-}
-    )
-    }
-    
-
-        /**
-         * PUBLIC-ONLY key material for crossing the Tauri webview boundary. The secret
-         * halves of the keypair NEVER leave the Rust process — the renderer receives
-         * only the public keys needed to build pairing QR payloads, and the pairing
-         * handler reads the private halves from the process-global registry populated
-         * here (NOT a dropped temporary — audit finding #14).
-         */
-    @Throws(KyberException::class) fun `generatePqPairingPublic`(): PqPairingPublic {
-            return FfiConverterTypePqPairingPublic.lift(
-    uniffiRustCallWithError(KyberException) { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_generate_pq_pairing_public(
-        _status)
-}
-    )
-    }
-    
-
-    @Throws(KyberException::class) fun `generateRekeyAckMessage`(`peerIdentity`: kotlin.String, `seq`: kotlin.ULong): RatchetEncryptedMessage {
-            return FfiConverterTypeRatchetEncryptedMessage.lift(
-    uniffiRustCallWithError(KyberException) { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_generate_rekey_ack_message(
-        FfiConverterString.lower(`peerIdentity`),FfiConverterULong.lower(`seq`),_status)
-}
-    )
-    }
-    
-
-    @Throws(KyberException::class) fun `generateSasCode`(`hostPk`: kotlin.ByteArray, `clientPk`: kotlin.ByteArray, `sharedSecret`: kotlin.ByteArray): kotlin.String {
-            return FfiConverterString.lift(
-    uniffiRustCallWithError(KyberException) { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_generate_sas_code(
-        FfiConverterByteArray.lower(`hostPk`),FfiConverterByteArray.lower(`clientPk`),FfiConverterByteArray.lower(`sharedSecret`),_status)
 }
     )
     }
@@ -3197,8 +3681,12 @@ public object FfiConverterSequenceString: FfiConverterRustBuffer<List<kotlin.Str
     @Throws(KyberException::class) fun `generateSasCodeWithKemHandle`(`hostPk`: kotlin.ByteArray, `clientMlkemPk`: kotlin.ByteArray, `kemHandleId`: kotlin.ULong): kotlin.String {
             return FfiConverterString.lift(
     uniffiRustCallWithError(KyberException) { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_generate_sas_code_with_kem_handle(
-        FfiConverterByteArray.lower(`hostPk`),FfiConverterByteArray.lower(`clientMlkemPk`),FfiConverterULong.lower(`kemHandleId`),_status)
+    UniffiLib.uniffi_core_crypto_fn_func_generate_sas_code_with_kem_handle(
+    
+        
+        FfiConverterByteArray.lower(`hostPk`),
+        FfiConverterByteArray.lower(`clientMlkemPk`),
+        FfiConverterULong.lower(`kemHandleId`),_status)
 }
     )
     }
@@ -3210,7 +3698,9 @@ public object FfiConverterSequenceString: FfiConverterRustBuffer<List<kotlin.Str
     @Throws(KyberException::class) fun `getPqKeypairPublic`(`handle`: kotlin.ULong): PqPairingPublic {
             return FfiConverterTypePqPairingPublic.lift(
     uniffiRustCallWithError(KyberException) { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_get_pq_keypair_public(
+    UniffiLib.uniffi_core_crypto_fn_func_get_pq_keypair_public(
+    
+        
         FfiConverterULong.lower(`handle`),_status)
 }
     )
@@ -3218,33 +3708,13 @@ public object FfiConverterSequenceString: FfiConverterRustBuffer<List<kotlin.Str
     
 
         /**
-         * THE shared hex→bytes codec (AUDIT #12). Mirrors [`hex_encode`].
-         */
-    @Throws(KyberException::class) fun `hexDecode`(`encoded`: kotlin.String): kotlin.ByteArray {
-            return FfiConverterByteArray.lift(
-    uniffiRustCallWithError(KyberException) { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_hex_decode(
-        FfiConverterString.lower(`encoded`),_status)
-}
-    )
-    }
-    
-
-        /**
-         * THE shared byte→hex codec (AUDIT #12). One encode/decode pair, exposed via
-         * UniFFI so BOTH platforms serialize wire fields identically. The Android app
-         * previously hand-rolled `joinToString { "%02x".format(it) }` for the pairing
-         * KEM ciphertext while the desktop used the Rust `hex` crate — two
-         * independent implementations of the same serialization is exactly the drift
-         * surface the binary-TLV mandate was meant to eliminate (a future contributor
-         * "fixing" one side's encoding silently corrupts the other). Round-tripping
-         * every wire field through this codec (see the desktop wire-format conformance
-         * test) makes the encoding a single source of truth.
-         */ fun `hexEncode`(`data`: kotlin.ByteArray): kotlin.String {
-            return FfiConverterString.lift(
+         * Report whether this CPU supports hardware AES acceleration (`AES-NI` / ARMv8 Crypto).
+         */ fun `hasHardwareAes`(): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
     uniffiRustCall() { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_hex_encode(
-        FfiConverterByteArray.lower(`data`),_status)
+    UniffiLib.uniffi_core_crypto_fn_func_has_hardware_aes(
+    
+        _status)
 }
     )
     }
@@ -3253,7 +3723,8 @@ public object FfiConverterSequenceString: FfiConverterRustBuffer<List<kotlin.Str
     @Throws(KyberException::class) fun `initializePqHandshake`()
         = 
     uniffiRustCallWithError(KyberException) { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_initialize_pq_handshake(
+    UniffiLib.uniffi_core_crypto_fn_func_initialize_pq_handshake(
+    
         _status)
 }
     
@@ -3267,420 +3738,12 @@ public object FfiConverterSequenceString: FfiConverterRustBuffer<List<kotlin.Str
          */ fun `kemSizes`(): List<kotlin.ULong> {
             return FfiConverterSequenceULong.lift(
     uniffiRustCall() { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_kem_sizes(
+    UniffiLib.uniffi_core_crypto_fn_func_kem_sizes(
+    
         _status)
 }
     )
     }
-    
-
-    @Throws(KyberException::class) fun `listenForBeacons`(`timeoutSecs`: kotlin.ULong): List<kotlin.String> {
-            return FfiConverterSequenceString.lift(
-    uniffiRustCallWithError(KyberException) { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_listen_for_beacons(
-        FfiConverterULong.lower(`timeoutSecs`),_status)
-}
-    )
-    }
-    
-
-    @Throws(KyberException::class) fun `performStunHolePunch`(`stunHost`: kotlin.String): kotlin.String {
-            return FfiConverterString.lift(
-    uniffiRustCallWithError(KyberException) { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_perform_stun_hole_punch(
-        FfiConverterString.lower(`stunHost`),_status)
-}
-    )
-    }
-    
-
-    @Throws(KyberException::class) fun `quicBindServer`(`port`: kotlin.UShort)
-        = 
-    uniffiRustCallWithError(KyberException) { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_quic_bind_server(
-        FfiConverterUShort.lower(`port`),_status)
-}
-    
-    
-
-        /**
-         * Touch the active QUIC connection (audit finding #25): pokes the bridge so
-         * a Doze-mode keepalive performs a REAL heartbeat instead of a fake sleep. If
-         * the connection is down (e.g. Doze dropped it), the reconnect machinery
-         * re-establishes it on the next send; the touch itself is non-blocking. Used
-         * by the Android foreground service's doze keepalive.
-         */ fun `quicBridgeTouch`()
-        = 
-    uniffiRustCall() { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_quic_bridge_touch(
-        _status)
-}
-    
-    
-
-        /**
-         * Capture the current server's certificate hash WITHOUT storing it (no silent
-         * TOFU). The caller persists this ONLY after out-of-band SAS confirmation so a
-         * first-connection MitM can never become the permanently trusted identity.
-         */ fun `quicCaptureServerCertHash`(): kotlin.String? {
-            return FfiConverterOptionalString.lift(
-    uniffiRustCall() { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_quic_capture_server_cert_hash(
-        _status)
-}
-    )
-    }
-    
-
-    @Throws(KyberException::class) fun `quicConnect`(`host`: kotlin.String, `port`: kotlin.UShort, `pinnedCertHashHex`: kotlin.String): kotlin.Boolean {
-            return FfiConverterBoolean.lift(
-    uniffiRustCallWithError(KyberException) { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_quic_connect(
-        FfiConverterString.lower(`host`),FfiConverterUShort.lower(`port`),FfiConverterString.lower(`pinnedCertHashHex`),_status)
-}
-    )
-    }
-    
-
-        /**
-         * Bootstrap-pairing connect: permits private (LAN) addresses. Loopback is
-         * always blocked. `pinned_cert_hash_hex` is the SHA-256 of the server
-         * certificate that was bound into the pairing QR (audit finding #15): when
-         * provided, the client verifies the server cert against it BEFORE the KEM
-         * handshake, so a bootstrap MITM cannot present its own certificate and later
-         * become the pinned identity. Empty (legacy QR without a hash) falls back to
-         * accepting any cert for the handshake — content stays protected by the
-         * app-layer ratchet, but the pin must then be re-derived from a connection
-         * authenticated with the derived session key.
-         * ONLY use from the pairing flow (audit finding #6 — the SSRF guard
-         * previously made LAN pairing unreachable).
-         */
-    @Throws(KyberException::class) fun `quicConnectPairingBootstrap`(`host`: kotlin.String, `port`: kotlin.UShort, `pinnedCertHashHex`: kotlin.String): kotlin.Boolean {
-            return FfiConverterBoolean.lift(
-    uniffiRustCallWithError(KyberException) { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_quic_connect_pairing_bootstrap(
-        FfiConverterString.lower(`host`),FfiConverterUShort.lower(`port`),FfiConverterString.lower(`pinnedCertHashHex`),_status)
-}
-    )
-    }
-    
-
-        /**
-         * Post-pairing connect that presents a per-install client identity certificate
-         * (DER cert + DER PKCS#8 key) so the server authorizes the peer by cert hash
-         * instead of IP (audit finding #8).
-         */
-    @Throws(KyberException::class) fun `quicConnectWithClientCert`(`host`: kotlin.String, `port`: kotlin.UShort, `pinnedCertHashHex`: kotlin.String, `clientCertDer`: kotlin.ByteArray, `clientKeyDer`: kotlin.ByteArray): kotlin.Boolean {
-            return FfiConverterBoolean.lift(
-    uniffiRustCallWithError(KyberException) { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_quic_connect_with_client_cert(
-        FfiConverterString.lower(`host`),FfiConverterUShort.lower(`port`),FfiConverterString.lower(`pinnedCertHashHex`),FfiConverterByteArray.lower(`clientCertDer`),FfiConverterByteArray.lower(`clientKeyDer`),_status)
-}
-    )
-    }
-    
- fun `quicDisconnect`()
-        = 
-    uniffiRustCall() { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_quic_disconnect(
-        _status)
-}
-    
-    
-
-        /**
-         * Close the connection to a specific peer (mesh teardown).
-         */ fun `quicDisconnectPeer`(`peerKey`: kotlin.String)
-        = 
-    uniffiRustCall() { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_quic_disconnect_peer(
-        FfiConverterString.lower(`peerKey`),_status)
-}
-    
-    
-
-        /**
-         * Register a LAST-KNOWN-GOOD candidate address for a peer (audit F3 —
-         * "Seamless Path Migration"). The reconnect path rotates through the
-         * candidate set when the primary address goes stale (DHCP renewal,
-         * Wi-Fi→cellular handoff, subnet change), so a desktop whose LAN IP changed is
-         * still reachable via an alternate address learned through beacon/mDNS
-         * discovery or a prior successful connect. The peer key is the pinned cert
-         * hash (or "ip:port" pre-pairing). Returns false when the peer is not
-         * registered or the address was already known.
-         */ fun `quicNotePeerCandidateAddress`(`peerKey`: kotlin.String, `host`: kotlin.String, `port`: kotlin.UShort): kotlin.Boolean {
-            return FfiConverterBoolean.lift(
-    uniffiRustCall() { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_quic_note_peer_candidate_address(
-        FfiConverterString.lower(`peerKey`),FfiConverterString.lower(`host`),FfiConverterUShort.lower(`port`),_status)
-}
-    )
-    }
-    
-
-        /**
-         * List the peer keys of every registered QUIC connection.
-         */ fun `quicRegisteredPeers`(): List<kotlin.String> {
-            return FfiConverterSequenceString.lift(
-    uniffiRustCall() { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_quic_registered_peers(
-        _status)
-}
-    )
-    }
-    
-
-    @Throws(KyberException::class) fun `quicSendAndRecv`(`streamType`: kotlin.UByte, `bodyJson`: kotlin.String): kotlin.String {
-            return FfiConverterString.lift(
-    uniffiRustCallWithError(KyberException) { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_quic_send_and_recv(
-        FfiConverterUByte.lower(`streamType`),FfiConverterString.lower(`bodyJson`),_status)
-}
-    )
-    }
-    
-
-        /**
-         * Send/recv on the connection registered for a SPECIFIC peer key. This is the
-         * mesh addressing path: each peer connected via `quic_connect` is stored under
-         * its own registry entry, so multiple devices can be active simultaneously.
-         * The peer key is the pinned cert hash when provided, else "ip:port".
-         *
-         * AUDIT F5: every send/recv is bounded by a hard timeout. On expiry the peer
-         * connection is CLOSED so the reconnect state machine re-establishes against
-         * the candidate address set (audit F3) — without this, a blackholed network
-         * (no ICMP, no TCP reset) would leave the poll/SMS threads blocked for minutes
-         * and every subsequent poll would reuse the same dead connection.
-         */
-    @Throws(KyberException::class) fun `quicSendAndRecvTo`(`peerKey`: kotlin.String, `streamType`: kotlin.UByte, `bodyJson`: kotlin.String): kotlin.String {
-            return FfiConverterString.lift(
-    uniffiRustCallWithError(KyberException) { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_quic_send_and_recv_to(
-        FfiConverterString.lower(`peerKey`),FfiConverterUByte.lower(`streamType`),FfiConverterString.lower(`bodyJson`),_status)
-}
-    )
-    }
-    
-
-        /**
-         * SHA-256 hash (hex) of the desktop server's own identity certificate.
-         * Embedded in the pairing QR so the phone pins the certificate bound to the
-         * QR rather than the certificate observed on a (possibly MITM'd) bootstrap
-         * connection (audit finding #15).
-         */ fun `quicServerCertHash`(): kotlin.String? {
-            return FfiConverterOptionalString.lift(
-    uniffiRustCall() { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_quic_server_cert_hash(
-        _status)
-}
-    )
-    }
-    
-
-        /**
-         * Explicitly persist a server certificate pin after the user confirmed the
-         * SAS out-of-band. This is the ONLY path that writes the trusted identity.
-         */
-    @Throws(KyberException::class) fun `quicStoreServerPin`(`certHash`: kotlin.String)
-        = 
-    uniffiRustCallWithError(KyberException) { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_quic_store_server_pin(
-        FfiConverterString.lower(`certHash`),_status)
-}
-    
-    
-
-        /**
-         * Bump the pairing epoch of the live session for a peer (audit finding #2).
-         * Called by the Android app immediately after a RE-PAIR so a stale
-         * pre-re-pair snapshot on disk can be recognized as cross-epoch and refused
-         * by `ratchet_import_session`. Returns the new epoch, or None when no live
-         * session exists.
-         */ fun `ratchetBumpPairingEpoch`(`peerIdentity`: kotlin.String): kotlin.ULong? {
-            return FfiConverterOptionalULong.lift(
-    uniffiRustCall() { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_ratchet_bump_pairing_epoch(
-        FfiConverterString.lower(`peerIdentity`),_status)
-}
-    )
-    }
-    
- fun `ratchetClearAllSessions`()
-        = 
-    uniffiRustCall() { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_ratchet_clear_all_sessions(
-        _status)
-}
-    
-    
-
-        /**
-         * Clear the pending RekeyAck carrier — called after a poll response carrying
-         * the peeked ack has been successfully written (audit finding #6).
-         */ fun `ratchetConsumeRekeyAck`(`peerIdentity`: kotlin.String): kotlin.Boolean {
-            return FfiConverterBoolean.lift(
-    uniffiRustCall() { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_ratchet_consume_rekey_ack(
-        FfiConverterString.lower(`peerIdentity`),_status)
-}
-    )
-    }
-    
-
-        /**
-         * Decrypt a ratchet message from a BINARY TLV frame, rekey-aware (audit
-         * finding #12). Handles the same rekey payloads as the hex path.
-         */
-    @Throws(KyberException::class) fun `ratchetDecryptMessageBinary`(`peerIdentity`: kotlin.String, `data`: kotlin.ByteArray): kotlin.ByteArray {
-            return FfiConverterByteArray.lift(
-    uniffiRustCallWithError(KyberException) { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_ratchet_decrypt_message_binary(
-        FfiConverterString.lower(`peerIdentity`),FfiConverterByteArray.lower(`data`),_status)
-}
-    )
-    }
-    
-
-        /**
-         * AUDIT #13: the NON-rekey-aware decrypt surface is REMOVED from the UniFFI
-         * surface entirely (previously `ratchet_decrypt_message`). It was a footgun —
-         * it accepted only (nonce, ciphertext), so a message carrying a rekey payload
-         * (every `rekey_interval`-th message) is AEAD-bound to that payload and
-         * CANNOT be decrypted with an empty AAD; a misrouting caller silently dropped
-         * every carrier, never derived the peer's proposal, never ACKed, and stalled
-         * the peer's rekey. The rekey-aware binary dispatcher
-         * [`ratchet_decrypt_message_binary`] is now the ONLY inbound decrypt path —
-         * the footgun cannot be re-introduced by a future caller, because the type-
-         * level surface no longer exists. (The internal `ratchet_decrypt_message_impl`
-         * remains for tests/back-compat inside the crate.)
-         */
-    @Throws(KyberException::class) fun `ratchetDecryptWithRekeyMessage`(`peerIdentity`: kotlin.String, `nonce`: kotlin.ByteArray, `ciphertext`: kotlin.ByteArray, `rekeyCiphertext`: kotlin.ByteArray?, `rekeyX25519Pk`: kotlin.ByteArray?, `rekeyMlkemPk`: kotlin.ByteArray?): kotlin.ByteArray {
-            return FfiConverterByteArray.lift(
-    uniffiRustCallWithError(KyberException) { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_ratchet_decrypt_with_rekey_message(
-        FfiConverterString.lower(`peerIdentity`),FfiConverterByteArray.lower(`nonce`),FfiConverterByteArray.lower(`ciphertext`),FfiConverterOptionalByteArray.lower(`rekeyCiphertext`),FfiConverterOptionalByteArray.lower(`rekeyX25519Pk`),FfiConverterOptionalByteArray.lower(`rekeyMlkemPk`),_status)
-}
-    )
-    }
-    
-
-    @Throws(KyberException::class) fun `ratchetEncryptMessage`(`peerIdentity`: kotlin.String, `plaintext`: kotlin.ByteArray): RatchetEncryptedMessage {
-            return FfiConverterTypeRatchetEncryptedMessage.lift(
-    uniffiRustCallWithError(KyberException) { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_ratchet_encrypt_message(
-        FfiConverterString.lower(`peerIdentity`),FfiConverterByteArray.lower(`plaintext`),_status)
-}
-    )
-    }
-    
-
-        /**
-         * Encrypt a plaintext and return the ratchet message as a BINARY TLV frame
-         * (audit finding #12). The binary framing is the single cross-platform
-         * serialization contract — no hex-in-JSON drift surface and ~2x smaller than
-         * hex-encoded fields.
-         */
-    @Throws(KyberException::class) fun `ratchetEncryptMessageBinary`(`peerIdentity`: kotlin.String, `plaintext`: kotlin.ByteArray): kotlin.ByteArray {
-            return FfiConverterByteArray.lift(
-    uniffiRustCallWithError(KyberException) { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_ratchet_encrypt_message_binary(
-        FfiConverterString.lower(`peerIdentity`),FfiConverterByteArray.lower(`plaintext`),_status)
-}
-    )
-    }
-    
-
-        /**
-         * Export a ratchet session as a serialized snapshot (JSON bytes) for
-         * encrypted persistence. Returns None if no session exists for the peer.
-         */
-    @Throws(KyberException::class) fun `ratchetExportSession`(`peerIdentity`: kotlin.String): kotlin.ByteArray? {
-            return FfiConverterOptionalByteArray.lift(
-    uniffiRustCallWithError(KyberException) { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_ratchet_export_session(
-        FfiConverterString.lower(`peerIdentity`),_status)
-}
-    )
-    }
-    
-
-        /**
-         * Export a ratchet session and AEAD-wrap the serialized snapshot INSIDE Rust
-         * (audit finding #5). Returns an `EncryptedPayload` — the raw serialized
-         * state NEVER crosses the UniFFI boundary as plaintext, so no complete
-         * session key material ever sits on the JVM heap. `wrap_key` is the caller's
-         * at-rest wrap key (32 bytes, caller-owned by design). The Android app uses
-         * this for its per-poll snapshot persistence instead of the raw export + JVM
-         * Base64 + re-entry dance.
-         */
-    @Throws(KyberException::class) fun `ratchetExportSessionWrapped`(`peerIdentity`: kotlin.String, `wrapKey`: kotlin.ByteArray): EncryptedPayload? {
-            return FfiConverterOptionalTypeEncryptedPayload.lift(
-    uniffiRustCallWithError(KyberException) { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_ratchet_export_session_wrapped(
-        FfiConverterString.lower(`peerIdentity`),FfiConverterByteArray.lower(`wrapKey`),_status)
-}
-    )
-    }
-    
-
-        /**
-         * Take the pending RekeyAck carrier seq (if any) and produce the encrypted
-         * ACK message to send back to the peer. Returns None when no ACK is pending.
-         */
-    @Throws(KyberException::class) fun `ratchetGenerateRekeyAck`(`peerIdentity`: kotlin.String): RatchetEncryptedMessage? {
-            return FfiConverterOptionalTypeRatchetEncryptedMessage.lift(
-    uniffiRustCallWithError(KyberException) { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_ratchet_generate_rekey_ack(
-        FfiConverterString.lower(`peerIdentity`),_status)
-}
-    )
-    }
-    
-
-        /**
-         * Take the pending RekeyAck carrier seq and produce the encrypted ACK as a
-         * BINARY TLV (audit finding #12), consuming the carrier in the same session
-         * lock. This is the phone's outbound RekeyAck channel: the phone attaches the
-         * returned TLV to its next poll request so the desktop can commit its
-         * outgoing proposal (audit finding #1 — the missing phone→desktop ack).
-         */
-    @Throws(KyberException::class) fun `ratchetGenerateRekeyAckBinary`(`peerIdentity`: kotlin.String): kotlin.ByteArray? {
-            return FfiConverterOptionalByteArray.lift(
-    uniffiRustCallWithError(KyberException) { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_ratchet_generate_rekey_ack_binary(
-        FfiConverterString.lower(`peerIdentity`),_status)
-}
-    )
-    }
-    
-
-        /**
-         * NON-CONSUMING variant of `ratchet_generate_rekey_ack_binary`: produces the
-         * ack TLV without clearing the pending carrier, so a poll response lost on
-         * the wire can be retried (audit finding #6). Callers MUST clear the carrier
-         * with `ratchet_consume_rekey_ack` only after the response is written.
-         */
-    @Throws(KyberException::class) fun `ratchetGenerateRekeyAckBinaryPeek`(`peerIdentity`: kotlin.String): kotlin.ByteArray? {
-            return FfiConverterOptionalByteArray.lift(
-    uniffiRustCallWithError(KyberException) { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_ratchet_generate_rekey_ack_binary_peek(
-        FfiConverterString.lower(`peerIdentity`),_status)
-}
-    )
-    }
-    
-
-        /**
-         * Restore a ratchet session from a previously exported (and decrypted)
-         * snapshot. Replaces any existing session for the peer.
-         */
-    @Throws(KyberException::class) fun `ratchetImportSession`(`peerIdentity`: kotlin.String, `data`: kotlin.ByteArray)
-        = 
-    uniffiRustCallWithError(KyberException) { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_ratchet_import_session(
-        FfiConverterString.lower(`peerIdentity`),FfiConverterByteArray.lower(`data`),_status)
-}
-    
     
 
         /**
@@ -3691,167 +3754,15 @@ public object FfiConverterSequenceString: FfiConverterRustBuffer<List<kotlin.Str
     @Throws(KyberException::class) fun `ratchetInitSessionFromKemHandle`(`peerIdentity`: kotlin.String, `isInitiator`: kotlin.Boolean, `keypairHandle`: kotlin.ULong, `kemHandleId`: kotlin.ULong, `peerX25519Pk`: kotlin.ByteArray, `peerMlkemPk`: kotlin.ByteArray): kotlin.String {
             return FfiConverterString.lift(
     uniffiRustCallWithError(KyberException) { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_ratchet_init_session_from_kem_handle(
-        FfiConverterString.lower(`peerIdentity`),FfiConverterBoolean.lower(`isInitiator`),FfiConverterULong.lower(`keypairHandle`),FfiConverterULong.lower(`kemHandleId`),FfiConverterByteArray.lower(`peerX25519Pk`),FfiConverterByteArray.lower(`peerMlkemPk`),_status)
-}
-    )
-    }
+    UniffiLib.uniffi_core_crypto_fn_func_ratchet_init_session_from_kem_handle(
     
- fun `ratchetPeerIds`(): List<kotlin.String> {
-            return FfiConverterSequenceString.lift(
-    uniffiRustCall() { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_ratchet_peer_ids(
-        _status)
-}
-    )
-    }
-    
-
-    @Throws(KyberException::class) fun `ratchetProcessRekeyAck`(`peerIdentity`: kotlin.String, `seq`: kotlin.ULong): kotlin.Boolean {
-            return FfiConverterBoolean.lift(
-    uniffiRustCallWithError(KyberException) { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_ratchet_process_rekey_ack(
-        FfiConverterString.lower(`peerIdentity`),FfiConverterULong.lower(`seq`),_status)
-}
-    )
-    }
-    
-
-        /**
-         * Decrypt (rekey-aware) and process a peer's RekeyAck carried as a BINARY TLV
-         * (audit finding #12): commits the peer's ack of OUR outgoing proposal. The
-         * ack is decrypted rekey-aware because a ratchet message at a rekey boundary
-         * carries a rekey payload whose AEAD tag binds those fields (audit finding
-         * #3 — the non-rekey decrypt would drop it).
-         */
-    @Throws(KyberException::class) fun `ratchetProcessRekeyAckBinary`(`peerIdentity`: kotlin.String, `data`: kotlin.ByteArray): kotlin.Boolean {
-            return FfiConverterBoolean.lift(
-    uniffiRustCallWithError(KyberException) { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_ratchet_process_rekey_ack_binary(
-        FfiConverterString.lower(`peerIdentity`),FfiConverterByteArray.lower(`data`),_status)
-}
-    )
-    }
-    
-
-        /**
-         * Process a peer's encrypted Synchronize packet carried as a BINARY TLV:
-         * decrypts it rekey-aware (authenticating the sender and adopting any rekey
-         * payload the packet carried), verifies it is a `Synchronize`, and only then
-         * resyncs our receiving chain to the authenticated target. Returns the number
-         * of skipped messages. Refuses (rate-limited / pending rekey / budget
-         * exhausted) per the audit finding #4 hardening.
-         */
-    @Throws(KyberException::class) fun `ratchetProcessSynchronize`(`peerIdentity`: kotlin.String, `data`: kotlin.ByteArray): kotlin.ULong {
-            return FfiConverterULong.lift(
-    uniffiRustCallWithError(KyberException) { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_ratchet_process_synchronize(
-        FfiConverterString.lower(`peerIdentity`),FfiConverterByteArray.lower(`data`),_status)
-}
-    )
-    }
-    
-
-        /**
-         * The receiver's current recv counter — used to build a Synchronize request
-         * when a gap exceeds max_skip.
-         */
-    @Throws(KyberException::class) fun `ratchetRecvCount`(`peerIdentity`: kotlin.String): kotlin.ULong {
-            return FfiConverterULong.lift(
-    uniffiRustCallWithError(KyberException) { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_ratchet_recv_count(
-        FfiConverterString.lower(`peerIdentity`),_status)
-}
-    )
-    }
-    
- fun `ratchetRemoveSession`(`peerIdentity`: kotlin.String): kotlin.Boolean {
-            return FfiConverterBoolean.lift(
-    uniffiRustCall() { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_ratchet_remove_session(
-        FfiConverterString.lower(`peerIdentity`),_status)
-}
-    )
-    }
-    
-
-        /**
-         * The sender's current send counter — carried in every poll response so the
-         * peer can detect a receive-chain gap exceeding max_skip and resync (the
-         * Synchronize recovery path, audit finding #4).
-         */
-    @Throws(KyberException::class) fun `ratchetSendCount`(`peerIdentity`: kotlin.String): kotlin.ULong {
-            return FfiConverterULong.lift(
-    uniffiRustCallWithError(KyberException) { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_ratchet_send_count(
-        FfiConverterString.lower(`peerIdentity`),_status)
-}
-    )
-    }
-    
-
-        /**
-         * Live-session rollback watermark (audit finding #2 follow-up):
-         * `(pairing_epoch, ratchet_generation, send_message_count,
-         * recv_message_count)`. The Android snapshot-persistence path records this as
-         * its monotonic high-water mark so a later restore can refuse a rolled-back
-         * snapshot exactly like the desktop store does. Returns None when no session
-         * exists for the peer.
-         */
-    @Throws(KyberException::class) fun `ratchetSessionWatermark`(`peerIdentity`: kotlin.String): RatchetWatermark? {
-            return FfiConverterOptionalTypeRatchetWatermark.lift(
-    uniffiRustCallWithError(KyberException) { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_ratchet_session_watermark(
-        FfiConverterString.lower(`peerIdentity`),_status)
-}
-    )
-    }
-    
-
-        /**
-         * Parse the full 4-tuple rollback watermark out of a serialized ratchet
-         * snapshot (audit finding #2 follow-up). Used by the Android cold-start
-         * restore path (after unwrapping the snapshot) and by the desktop store's
-         * restore check — the field mapping lives in ONE registry function so no
-         * caller re-derives the watermark from a different set of fields. Returns
-         * None when the blob does not parse as a snapshot.
-         */
-    @Throws(KyberException::class) fun `ratchetSnapshotWatermark`(`data`: kotlin.ByteArray): RatchetWatermark? {
-            return FfiConverterOptionalTypeRatchetWatermark.lift(
-    uniffiRustCallWithError(KyberException) { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_ratchet_snapshot_watermark(
-        FfiConverterByteArray.lower(`data`),_status)
-}
-    )
-    }
-    
-
-        /**
-         * Build an encrypted `Synchronize` packet carrying our current send counter.
-         * The peer processes it via `ratchet_process_synchronize` — the ONLY path that
-         * honors a resync target (audit finding #4: the plaintext counter in the poll
-         * body is never acted on).
-         */
-    @Throws(KyberException::class) fun `ratchetSynchronizePacket`(`peerIdentity`: kotlin.String): RatchetEncryptedMessage {
-            return FfiConverterTypeRatchetEncryptedMessage.lift(
-    uniffiRustCallWithError(KyberException) { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_ratchet_synchronize_packet(
-        FfiConverterString.lower(`peerIdentity`),_status)
-}
-    )
-    }
-    
-
-        /**
-         * Binary-TLV variant of `ratchet_synchronize_packet` (audit finding #12):
-         * returns the full TLV framing including any rekey payload the packet carried,
-         * so the peer can process it rekey-aware via `ratchet_process_synchronize`.
-         */
-    @Throws(KyberException::class) fun `ratchetSynchronizePacketBinary`(`peerIdentity`: kotlin.String): kotlin.ByteArray {
-            return FfiConverterByteArray.lift(
-    uniffiRustCallWithError(KyberException) { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_ratchet_synchronize_packet_binary(
-        FfiConverterString.lower(`peerIdentity`),_status)
+        
+        FfiConverterString.lower(`peerIdentity`),
+        FfiConverterBoolean.lower(`isInitiator`),
+        FfiConverterULong.lower(`keypairHandle`),
+        FfiConverterULong.lower(`kemHandleId`),
+        FfiConverterByteArray.lower(`peerX25519Pk`),
+        FfiConverterByteArray.lower(`peerMlkemPk`),_status)
 }
     )
     }
@@ -3865,18 +3776,9 @@ public object FfiConverterSequenceString: FfiConverterRustBuffer<List<kotlin.Str
          */ fun `sessionDerivationSalt`(): kotlin.ByteArray {
             return FfiConverterByteArray.lift(
     uniffiRustCall() { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_session_derivation_salt(
-        _status)
-}
-    )
-    }
+    UniffiLib.uniffi_core_crypto_fn_func_session_derivation_salt(
     
-
-    @Throws(KyberException::class) fun `sessionKeyCreate`(`keyBytes`: kotlin.ByteArray): kotlin.ULong {
-            return FfiConverterULong.lift(
-    uniffiRustCallWithError(KyberException) { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_session_key_create(
-        FfiConverterByteArray.lower(`keyBytes`),_status)
+        _status)
 }
     )
     }
@@ -3885,8 +3787,12 @@ public object FfiConverterSequenceString: FfiConverterRustBuffer<List<kotlin.Str
     @Throws(KyberException::class) fun `sessionKeyDecrypt`(`handle`: kotlin.ULong, `nonce`: kotlin.ByteArray, `ciphertext`: kotlin.ByteArray): kotlin.ByteArray {
             return FfiConverterByteArray.lift(
     uniffiRustCallWithError(KyberException) { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_session_key_decrypt(
-        FfiConverterULong.lower(`handle`),FfiConverterByteArray.lower(`nonce`),FfiConverterByteArray.lower(`ciphertext`),_status)
+    UniffiLib.uniffi_core_crypto_fn_func_session_key_decrypt(
+    
+        
+        FfiConverterULong.lower(`handle`),
+        FfiConverterByteArray.lower(`nonce`),
+        FfiConverterByteArray.lower(`ciphertext`),_status)
 }
     )
     }
@@ -3894,7 +3800,9 @@ public object FfiConverterSequenceString: FfiConverterRustBuffer<List<kotlin.Str
  fun `sessionKeyDestroy`(`handle`: kotlin.ULong)
         = 
     uniffiRustCall() { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_session_key_destroy(
+    UniffiLib.uniffi_core_crypto_fn_func_session_key_destroy(
+    
+        
         FfiConverterULong.lower(`handle`),_status)
 }
     
@@ -3907,7 +3815,8 @@ public object FfiConverterSequenceString: FfiConverterRustBuffer<List<kotlin.Str
          */ fun `sessionKeyDestroyAll`()
         = 
     uniffiRustCall() { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_session_key_destroy_all(
+    UniffiLib.uniffi_core_crypto_fn_func_session_key_destroy_all(
+    
         _status)
 }
     
@@ -3916,8 +3825,11 @@ public object FfiConverterSequenceString: FfiConverterRustBuffer<List<kotlin.Str
     @Throws(KyberException::class) fun `sessionKeyEncrypt`(`handle`: kotlin.ULong, `data`: kotlin.ByteArray): EncryptedPayload {
             return FfiConverterTypeEncryptedPayload.lift(
     uniffiRustCallWithError(KyberException) { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_session_key_encrypt(
-        FfiConverterULong.lower(`handle`),FfiConverterByteArray.lower(`data`),_status)
+    UniffiLib.uniffi_core_crypto_fn_func_session_key_encrypt(
+    
+        
+        FfiConverterULong.lower(`handle`),
+        FfiConverterByteArray.lower(`data`),_status)
 }
     )
     }
@@ -3926,7 +3838,9 @@ public object FfiConverterSequenceString: FfiConverterRustBuffer<List<kotlin.Str
     @Throws(KyberException::class) fun `sessionKeyHash`(`handle`: kotlin.ULong): kotlin.String {
             return FfiConverterString.lift(
     uniffiRustCallWithError(KyberException) { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_session_key_hash(
+    UniffiLib.uniffi_core_crypto_fn_func_session_key_hash(
+    
+        
         FfiConverterULong.lower(`handle`),_status)
 }
     )
@@ -3940,7 +3854,9 @@ public object FfiConverterSequenceString: FfiConverterRustBuffer<List<kotlin.Str
          */ fun `sessionKeyPin`(`handle`: kotlin.ULong): kotlin.Boolean {
             return FfiConverterBoolean.lift(
     uniffiRustCall() { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_session_key_pin(
+    UniffiLib.uniffi_core_crypto_fn_func_session_key_pin(
+    
+        
         FfiConverterULong.lower(`handle`),_status)
 }
     )
@@ -3952,16 +3868,10 @@ public object FfiConverterSequenceString: FfiConverterRustBuffer<List<kotlin.Str
          */ fun `sessionKeyUnpin`(`handle`: kotlin.ULong)
         = 
     uniffiRustCall() { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_session_key_unpin(
+    UniffiLib.uniffi_core_crypto_fn_func_session_key_unpin(
+    
+        
         FfiConverterULong.lower(`handle`),_status)
-}
-    
-    
- fun `toggleFlightDataRecorder`(`enabled`: kotlin.Boolean)
-        = 
-    uniffiRustCall() { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_toggle_flight_data_recorder(
-        FfiConverterBoolean.lower(`enabled`),_status)
 }
     
     
@@ -3969,7 +3879,8 @@ public object FfiConverterSequenceString: FfiConverterRustBuffer<List<kotlin.Str
     @Throws(KyberException::class) fun `triggerPanicHardwareWipe`()
         = 
     uniffiRustCallWithError(KyberException) { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_trigger_panic_hardware_wipe(
+    UniffiLib.uniffi_core_crypto_fn_func_trigger_panic_hardware_wipe(
+    
         _status)
 }
     
@@ -3985,8 +3896,491 @@ public object FfiConverterSequenceString: FfiConverterRustBuffer<List<kotlin.Str
          */ fun `verifyMldsaSignature`(`payload`: kotlin.ByteArray, `signature`: kotlin.ByteArray, `publicKey`: kotlin.ByteArray): kotlin.Boolean {
             return FfiConverterBoolean.lift(
     uniffiRustCall() { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_verify_mldsa_signature(
-        FfiConverterByteArray.lower(`payload`),FfiConverterByteArray.lower(`signature`),FfiConverterByteArray.lower(`publicKey`),_status)
+    UniffiLib.uniffi_core_crypto_fn_func_verify_mldsa_signature(
+    
+        
+        FfiConverterByteArray.lower(`payload`),
+        FfiConverterByteArray.lower(`signature`),
+        FfiConverterByteArray.lower(`publicKey`),_status)
+}
+    )
+    }
+    
+
+        /**
+         * Zeroize and clear the process-global pairing keypair registry (audit
+         * KYP-2026-02 #15). The registry is the documented source of truth for the
+         * pairing handler's private halves; without this, the private halves survived
+         * `session_key_destroy_all` / `ratchet_clear_all_sessions` on the documented
+         * API path. Wired into the desktop self-destruct, the unpair paths, and kept
+         * as the panic-hook backstop via `zeroize_process_key_registry`.
+         */ fun `clearPqPairingRegistry`()
+        = 
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_core_crypto_fn_func_clear_pq_pairing_registry(
+    
+        _status)
+}
+    
+    
+
+        /**
+         * PUBLIC-ONLY key material for crossing the Tauri webview boundary. The secret
+         * halves of the keypair NEVER leave the Rust process — the renderer receives
+         * only the public keys needed to build pairing QR payloads, and the pairing
+         * handler reads the private halves from the process-global registry populated
+         * here (NOT a dropped temporary — audit finding #14).
+         */
+    @Throws(KyberException::class) fun `generatePqPairingPublic`(): PqPairingPublic {
+            return FfiConverterTypePqPairingPublic.lift(
+    uniffiRustCallWithError(KyberException) { _status ->
+    UniffiLib.uniffi_core_crypto_fn_func_generate_pq_pairing_public(
+    
+        _status)
+}
+    )
+    }
+    
+
+    @Throws(KyberException::class) fun `generateMeshIdentity`(): MeshIdentity {
+            return FfiConverterTypeMeshIdentity.lift(
+    uniffiRustCallWithError(KyberException) { _status ->
+    UniffiLib.uniffi_core_crypto_fn_func_generate_mesh_identity(
+    
+        _status)
+}
+    )
+    }
+    
+
+    @Throws(KyberException::class) fun `mdnsDiscoverOnce`(`expectedTokenKey`: kotlin.ByteArray?, `timeoutMs`: kotlin.ULong): List<DiscoveredLanPeer> {
+            return FfiConverterSequenceTypeDiscoveredLanPeer.lift(
+    uniffiRustCallWithError(KyberException) { _status ->
+    UniffiLib.uniffi_core_crypto_fn_func_mdns_discover_once(
+    
+        
+        FfiConverterOptionalByteArray.lower(`expectedTokenKey`),
+        FfiConverterULong.lower(`timeoutMs`),_status)
+}
+    )
+    }
+    
+
+    @Throws(KyberException::class) fun `meshConfigureClient`(`secretKeyHex`: kotlin.String, `directP2pEnabled`: kotlin.Boolean, `torShieldEnabled`: kotlin.Boolean, `customRelayUrl`: kotlin.String, `alwaysOnLowLatency`: kotlin.Boolean, `artiStateDir`: kotlin.String, `artiCacheDir`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    uniffiRustCallWithError(KyberException) { _status ->
+    UniffiLib.uniffi_core_crypto_fn_func_mesh_configure_client(
+    
+        
+        FfiConverterString.lower(`secretKeyHex`),
+        FfiConverterBoolean.lower(`directP2pEnabled`),
+        FfiConverterBoolean.lower(`torShieldEnabled`),
+        FfiConverterString.lower(`customRelayUrl`),
+        FfiConverterBoolean.lower(`alwaysOnLowLatency`),
+        FfiConverterString.lower(`artiStateDir`),
+        FfiConverterString.lower(`artiCacheDir`),_status)
+}
+    )
+    }
+    
+
+    @Throws(KyberException::class) fun `meshConnect`(`endpointId`: kotlin.String, `relayUrl`: kotlin.String?, `directAddrs`: List<kotlin.String>): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    uniffiRustCallWithError(KyberException) { _status ->
+    UniffiLib.uniffi_core_crypto_fn_func_mesh_connect(
+    
+        
+        FfiConverterString.lower(`endpointId`),
+        FfiConverterOptionalString.lower(`relayUrl`),
+        FfiConverterSequenceString.lower(`directAddrs`),_status)
+}
+    )
+    }
+    
+
+    @Throws(KyberException::class) fun `meshConnectionInfo`(`endpointId`: kotlin.String): ConnectionInfo {
+            return FfiConverterTypeConnectionInfo.lift(
+    uniffiRustCallWithError(KyberException) { _status ->
+    UniffiLib.uniffi_core_crypto_fn_func_mesh_connection_info(
+    
+        
+        FfiConverterString.lower(`endpointId`),_status)
+}
+    )
+    }
+    
+ fun `meshPauseForDoze`()
+        = 
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_core_crypto_fn_func_mesh_pause_for_doze(
+    
+        _status)
+}
+    
+    
+
+        /**
+         * Seal the relayed request E2E with the target peer's `relay_e2e_key`, forward
+         * it blindly through `relay_peer_id`, and fail closed unless the response
+         * decrypts and authenticates for the exact `(sender, target, stream, request_id)`.
+         */
+    @Throws(KyberException::class) fun `meshSendE2eRelayForward`(`relayPeerId`: kotlin.String, `targetPeerIdentity`: kotlin.String, `targetEndpointId`: kotlin.String, `innerStreamType`: kotlin.UByte, `plaintextPayload`: kotlin.ByteArray): kotlin.ByteArray {
+            return FfiConverterByteArray.lift(
+    uniffiRustCallWithError(KyberException) { _status ->
+    UniffiLib.uniffi_core_crypto_fn_func_mesh_send_e2e_relay_forward(
+    
+        
+        FfiConverterString.lower(`relayPeerId`),
+        FfiConverterString.lower(`targetPeerIdentity`),
+        FfiConverterString.lower(`targetEndpointId`),
+        FfiConverterUByte.lower(`innerStreamType`),
+        FfiConverterByteArray.lower(`plaintextPayload`),_status)
+}
+    )
+    }
+    
+
+    @Throws(KyberException::class) fun `meshSendRelayForward`(`relayPeerId`: kotlin.String, `targetEndpointId`: kotlin.String, `innerStreamType`: kotlin.UByte, `encryptedPayload`: kotlin.ByteArray): kotlin.ByteArray {
+            return FfiConverterByteArray.lift(
+    uniffiRustCallWithError(KyberException) { _status ->
+    UniffiLib.uniffi_core_crypto_fn_func_mesh_send_relay_forward(
+    
+        
+        FfiConverterString.lower(`relayPeerId`),
+        FfiConverterString.lower(`targetEndpointId`),
+        FfiConverterUByte.lower(`innerStreamType`),
+        FfiConverterByteArray.lower(`encryptedPayload`),_status)
+}
+    )
+    }
+    
+ fun `noiseDestroy`(`handle`: kotlin.ULong)
+        = 
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_core_crypto_fn_func_noise_destroy(
+    
+        
+        FfiConverterULong.lower(`handle`),_status)
+}
+    
+    
+
+    @Throws(KyberException::class) fun `noiseIkhfsNew`(`initiator`: kotlin.Boolean, `localX25519Sk`: kotlin.ByteArray, `remoteX25519Pk`: kotlin.ByteArray?, `prologue`: kotlin.ByteArray): kotlin.ULong {
+            return FfiConverterULong.lift(
+    uniffiRustCallWithError(KyberException) { _status ->
+    UniffiLib.uniffi_core_crypto_fn_func_noise_ikhfs_new(
+    
+        
+        FfiConverterBoolean.lower(`initiator`),
+        FfiConverterByteArray.lower(`localX25519Sk`),
+        FfiConverterOptionalByteArray.lower(`remoteX25519Pk`),
+        FfiConverterByteArray.lower(`prologue`),_status)
+}
+    )
+    }
+    
+ fun `noiseIsTransport`(`handle`: kotlin.ULong): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_core_crypto_fn_func_noise_is_transport(
+    
+        
+        FfiConverterULong.lower(`handle`),_status)
+}
+    )
+    }
+    
+
+    @Throws(KyberException::class) fun `noiseReadMessage`(`handle`: kotlin.ULong, `message`: kotlin.ByteArray): kotlin.ByteArray {
+            return FfiConverterByteArray.lift(
+    uniffiRustCallWithError(KyberException) { _status ->
+    UniffiLib.uniffi_core_crypto_fn_func_noise_read_message(
+    
+        
+        FfiConverterULong.lower(`handle`),
+        FfiConverterByteArray.lower(`message`),_status)
+}
+    )
+    }
+    
+
+    @Throws(KyberException::class) fun `noiseWriteMessage`(`handle`: kotlin.ULong, `payload`: kotlin.ByteArray): kotlin.ByteArray {
+            return FfiConverterByteArray.lift(
+    uniffiRustCallWithError(KyberException) { _status ->
+    UniffiLib.uniffi_core_crypto_fn_func_noise_write_message(
+    
+        
+        FfiConverterULong.lower(`handle`),
+        FfiConverterByteArray.lower(`payload`),_status)
+}
+    )
+    }
+    
+
+    @Throws(KyberException::class) fun `noiseXxhfsNew`(`initiator`: kotlin.Boolean, `localX25519Sk`: kotlin.ByteArray, `prologue`: kotlin.ByteArray): kotlin.ULong {
+            return FfiConverterULong.lift(
+    uniffiRustCallWithError(KyberException) { _status ->
+    UniffiLib.uniffi_core_crypto_fn_func_noise_xxhfs_new(
+    
+        
+        FfiConverterBoolean.lower(`initiator`),
+        FfiConverterByteArray.lower(`localX25519Sk`),
+        FfiConverterByteArray.lower(`prologue`),_status)
+}
+    )
+    }
+    
+
+    @Throws(KyberException::class) fun `quicBridgeTouch`()
+        = 
+    uniffiRustCallWithError(KyberException) { _status ->
+    UniffiLib.uniffi_core_crypto_fn_func_quic_bridge_touch(
+    
+        _status)
+}
+    
+    
+ fun `quicClose`()
+        = 
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_core_crypto_fn_func_quic_close(
+    
+        _status)
+}
+    
+    
+ fun `quicClosePeer`(`peerKey`: kotlin.String)
+        = 
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_core_crypto_fn_func_quic_close_peer(
+    
+        
+        FfiConverterString.lower(`peerKey`),_status)
+}
+    
+    
+ fun `quicIsConnected`(): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_core_crypto_fn_func_quic_is_connected(
+    
+        _status)
+}
+    )
+    }
+    
+ fun `quicNotePeerCandidateAddress`(`peerKey`: kotlin.String, `addr`: kotlin.String): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_core_crypto_fn_func_quic_note_peer_candidate_address(
+    
+        
+        FfiConverterString.lower(`peerKey`),
+        FfiConverterString.lower(`addr`),_status)
+}
+    )
+    }
+    
+ fun `quicRecentEvents`(): List<kotlin.String> {
+            return FfiConverterSequenceString.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_core_crypto_fn_func_quic_recent_events(
+    
+        _status)
+}
+    )
+    }
+    
+ fun `quicRecordDecryptOutcome`(`label`: kotlin.String, `outcome`: kotlin.String)
+        = 
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_core_crypto_fn_func_quic_record_decrypt_outcome(
+    
+        
+        FfiConverterString.lower(`label`),
+        FfiConverterString.lower(`outcome`),_status)
+}
+    
+    
+ fun `quicRegisteredPeers`(): List<kotlin.String> {
+            return FfiConverterSequenceString.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_core_crypto_fn_func_quic_registered_peers(
+    
+        _status)
+}
+    )
+    }
+    
+
+    @Throws(KyberException::class) fun `quicSendAndRecv`(`streamType`: kotlin.UByte, `bodyJson`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    uniffiRustCallWithError(KyberException) { _status ->
+    UniffiLib.uniffi_core_crypto_fn_func_quic_send_and_recv(
+    
+        
+        FfiConverterUByte.lower(`streamType`),
+        FfiConverterString.lower(`bodyJson`),_status)
+}
+    )
+    }
+    
+
+    @Throws(KyberException::class) fun `quicSendAndRecvTo`(`peerKey`: kotlin.String, `streamType`: kotlin.UByte, `bodyJson`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    uniffiRustCallWithError(KyberException) { _status ->
+    UniffiLib.uniffi_core_crypto_fn_func_quic_send_and_recv_to(
+    
+        
+        FfiConverterString.lower(`peerKey`),
+        FfiConverterUByte.lower(`streamType`),
+        FfiConverterString.lower(`bodyJson`),_status)
+}
+    )
+    }
+    
+ fun `torShieldActive`(): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_core_crypto_fn_func_tor_shield_active(
+    
+        _status)
+}
+    )
+    }
+    
+
+    @Throws(KyberException::class) fun `torShieldStart`(`artiStateDir`: kotlin.String, `artiCacheDir`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    uniffiRustCallWithError(KyberException) { _status ->
+    UniffiLib.uniffi_core_crypto_fn_func_tor_shield_start(
+    
+        
+        FfiConverterString.lower(`artiStateDir`),
+        FfiConverterString.lower(`artiCacheDir`),_status)
+}
+    )
+    }
+    
+ fun `torShieldStop`()
+        = 
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_core_crypto_fn_func_tor_shield_stop(
+    
+        _status)
+}
+    
+    
+
+    @Throws(KyberException::class) fun `createHardwareCommandPacket`(`commandType`: kotlin.String, `payloadJson`: kotlin.String, `timestamp`: kotlin.ULong): kotlin.String {
+            return FfiConverterString.lift(
+    uniffiRustCallWithError(KyberException) { _status ->
+    UniffiLib.uniffi_core_crypto_fn_func_create_hardware_command_packet(
+    
+        
+        FfiConverterString.lower(`commandType`),
+        FfiConverterString.lower(`payloadJson`),
+        FfiConverterULong.lower(`timestamp`),_status)
+}
+    )
+    }
+    
+
+    @Throws(KyberException::class) fun `createNotificationActionPacket`(`sbnKey`: kotlin.String, `actionIndex`: kotlin.UInt, `actionTitle`: kotlin.String, `timestamp`: kotlin.ULong): kotlin.String {
+            return FfiConverterString.lift(
+    uniffiRustCallWithError(KyberException) { _status ->
+    UniffiLib.uniffi_core_crypto_fn_func_create_notification_action_packet(
+    
+        
+        FfiConverterString.lower(`sbnKey`),
+        FfiConverterUInt.lower(`actionIndex`),
+        FfiConverterString.lower(`actionTitle`),
+        FfiConverterULong.lower(`timestamp`),_status)
+}
+    )
+    }
+    
+
+    @Throws(KyberException::class) fun `createNotificationPacket`(`title`: kotlin.String, `text`: kotlin.String, `appPackage`: kotlin.String, `timestamp`: kotlin.ULong): kotlin.String {
+            return FfiConverterString.lift(
+    uniffiRustCallWithError(KyberException) { _status ->
+    UniffiLib.uniffi_core_crypto_fn_func_create_notification_packet(
+    
+        
+        FfiConverterString.lower(`title`),
+        FfiConverterString.lower(`text`),
+        FfiConverterString.lower(`appPackage`),
+        FfiConverterULong.lower(`timestamp`),_status)
+}
+    )
+    }
+    
+
+    @Throws(KyberException::class) fun `createOutboundSmsPacket`(`recipient`: kotlin.String, `body`: kotlin.String, `timestamp`: kotlin.ULong): kotlin.String {
+            return FfiConverterString.lift(
+    uniffiRustCallWithError(KyberException) { _status ->
+    UniffiLib.uniffi_core_crypto_fn_func_create_outbound_sms_packet(
+    
+        
+        FfiConverterString.lower(`recipient`),
+        FfiConverterString.lower(`body`),
+        FfiConverterULong.lower(`timestamp`),_status)
+}
+    )
+    }
+    
+
+    @Throws(KyberException::class) fun `createSmsPacket`(`sender`: kotlin.String, `body`: kotlin.String, `timestamp`: kotlin.ULong): kotlin.String {
+            return FfiConverterString.lift(
+    uniffiRustCallWithError(KyberException) { _status ->
+    UniffiLib.uniffi_core_crypto_fn_func_create_sms_packet(
+    
+        
+        FfiConverterString.lower(`sender`),
+        FfiConverterString.lower(`body`),
+        FfiConverterULong.lower(`timestamp`),_status)
+}
+    )
+    }
+    
+
+    @Throws(KyberException::class) fun `generatePairingConfig`(`hostPkHex`: kotlin.String, `hostX25519PkHex`: kotlin.String, `endpointId`: kotlin.String, `relayUrl`: kotlin.String, `includeDirectIp`: kotlin.Boolean): PairingConfig {
+            return FfiConverterTypePairingConfig.lift(
+    uniffiRustCallWithError(KyberException) { _status ->
+    UniffiLib.uniffi_core_crypto_fn_func_generate_pairing_config(
+    
+        
+        FfiConverterString.lower(`hostPkHex`),
+        FfiConverterString.lower(`hostX25519PkHex`),
+        FfiConverterString.lower(`endpointId`),
+        FfiConverterString.lower(`relayUrl`),
+        FfiConverterBoolean.lower(`includeDirectIp`),_status)
+}
+    )
+    }
+    
+
+    @Throws(KyberException::class) fun `generatePathChallengeTokens`(`sessionKey`: kotlin.ByteArray): PathChallengeResult {
+            return FfiConverterTypePathChallengeResult.lift(
+    uniffiRustCallWithError(KyberException) { _status ->
+    UniffiLib.uniffi_core_crypto_fn_func_generate_path_challenge_tokens(
+    
+        
+        FfiConverterByteArray.lower(`sessionKey`),_status)
+}
+    )
+    }
+    
+
+    @Throws(KyberException::class) fun `generateSasCode`(`hostPk`: kotlin.ByteArray, `clientPk`: kotlin.ByteArray, `sharedSecret`: kotlin.ByteArray): kotlin.String {
+            return FfiConverterString.lift(
+    uniffiRustCallWithError(KyberException) { _status ->
+    UniffiLib.uniffi_core_crypto_fn_func_generate_sas_code(
+    
+        
+        FfiConverterByteArray.lower(`hostPk`),
+        FfiConverterByteArray.lower(`clientPk`),
+        FfiConverterByteArray.lower(`sharedSecret`),_status)
 }
     )
     }
@@ -3995,8 +4389,12 @@ public object FfiConverterSequenceString: FfiConverterRustBuffer<List<kotlin.Str
     @Throws(KyberException::class) fun `verifyPathResponseToken`(`sessionKey`: kotlin.ByteArray, `challengeToken`: kotlin.String, `responseToken`: kotlin.String): kotlin.Boolean {
             return FfiConverterBoolean.lift(
     uniffiRustCallWithError(KyberException) { _status ->
-    UniffiLib.INSTANCE.uniffi_core_crypto_fn_func_verify_path_response_token(
-        FfiConverterByteArray.lower(`sessionKey`),FfiConverterString.lower(`challengeToken`),FfiConverterString.lower(`responseToken`),_status)
+    UniffiLib.uniffi_core_crypto_fn_func_verify_path_response_token(
+    
+        
+        FfiConverterByteArray.lower(`sessionKey`),
+        FfiConverterString.lower(`challengeToken`),
+        FfiConverterString.lower(`responseToken`),_status)
 }
     )
     }

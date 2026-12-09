@@ -25,7 +25,6 @@ interface PairingDeps {
   pairingQrData: Ref<string>;
   pairingQrUrl: Ref<string>;
   showPairingQr: Ref<boolean>;
-  showManualIpDialog: Ref<boolean>;
   showSasVerification: Ref<boolean>;
   sasCode: Ref<string>;
   isConnected: ComputedRef<boolean>;
@@ -53,17 +52,12 @@ export function usePairing(deps: PairingDeps) {
     pairingQrData,
     pairingQrUrl,
     showPairingQr,
-    showManualIpDialog,
     showSasVerification,
     sasCode,
     saveSettings,
     checkConnectionState,
     refreshLogs,
   } = deps;
-
-  // Manual IP input state
-  const manualIpInput = ref("");
-  const manualPortInput = ref("9876");
 
   /// Fetch the QR pairing nonce issued by the backend (audit finding #5) and the
   /// server certificate hash (audit finding #15). The renderer must embed BOTH
@@ -111,22 +105,9 @@ export function usePairing(deps: PairingDeps) {
           "cannot build a valid pairing QR."
       );
     }
-    // The desktop's ML-DSA beacon signing public key (audit finding #5). The
-    // phone persists it at pairing and later REJECTS LAN beacons whose embedded
-    // signing key is not this key — so an unauthenticated beacon can never be
-    // forged to look like the paired desktop. Best-effort: if the command fails
-    // the QR still builds (the beacon key only gates the OPTIONAL LAN discovery
-    // IP hint, never pairing itself).
-    let beaconSigningPk = "";
-    try {
-      beaconSigningPk = (await invoke<string>("get_beacon_signing_key")) || "";
-    } catch (e) {
-      console.error("get_beacon_signing_key failed:", e);
-    }
     return {
       pairing_nonce_hex: nonce,
       server_cert_hash: serverCertHash,
-      ...(beaconSigningPk ? { beacon_signing_pk: beaconSigningPk } : {}),
     };
   };
 
@@ -138,7 +119,6 @@ export function usePairing(deps: PairingDeps) {
     const merged: Record<string, unknown> = { ...payload };
     if (binding.pairing_nonce_hex) merged.pairing_nonce_hex = binding.pairing_nonce_hex;
     if (binding.server_cert_hash) merged.server_cert_hash = binding.server_cert_hash;
-    if (binding.beacon_signing_pk) merged.beacon_signing_pk = binding.beacon_signing_pk;
     return merged;
   };
 
@@ -172,8 +152,7 @@ export function usePairing(deps: PairingDeps) {
   const handleCompletePairing = async () => {
     try {
       const status = await invoke<any>("get_pairing_status");
-      if (status && status.pending && status.sas_code) {
-        sasCode.value = status.sas_code;
+      if (status && status.pending) {
         showSasVerification.value = true;
       }
       await checkConnectionState();
@@ -189,9 +168,13 @@ export function usePairing(deps: PairingDeps) {
       return;
     }
     try {
+      const token = await invoke<string>("request_privilege_token", {
+        action: "confirm_pairing_sas",
+      });
       await invoke("confirm_pairing_sas", {
         verifiedSas: code,
-        pairedName: "Android Companion"
+        pairedName: "Android Companion",
+        token,
       });
       localActive.value = true;
       localMethod.value = "manual_ip";
@@ -210,79 +193,46 @@ export function usePairing(deps: PairingDeps) {
   };
 
   const handlePairLocally = async (method: string) => {
-    localMethod.value = method;
+    localMethod.value = method === "mdns" ? "iroh + On-Demand mDNS" : "iroh Direct/Relay";
     localActive.value = true;
-    // Wi-Fi Direct was removed from the product (audit finding #1: the group
-    // was never actually WPA2-secured, the passphrase never applied, and the
-    // Android join path was a dead stub) — `create_p2p_group` no longer exists.
+    const meshStatus = await invoke<{ endpoint_id: string; relay_url: string; direct_addrs: string[] }>(
+      "get_mesh_node_status"
+    );
+    await buildPairingQr({
+      method: "iroh",
+      endpoint_id: meshStatus.endpoint_id,
+      relay_url: meshStatus.relay_url,
+      direct_addrs: meshStatus.direct_addrs,
+      name: deviceName.value,
+      pqc_pub: keyPair.value?.mlkem_pk_hex || "",
+      x25519_pub: keyPair.value?.x25519_pk_hex || "",
+    });
+    // Start mDNS AFTER buildPairingQr so the beacon derives its rotating token
+    // from the newly issued QR pairing nonce rather than the previous nonce.
     if (method === "mdns") {
-      await buildPairingQr({
-        method: "mdns",
-        service: "_kyberpipe._tcp.local",
-        name: deviceName.value,
-        pqc_pub: keyPair.value?.mlkem_pk_hex || "",
-        x25519_pub: keyPair.value?.x25519_pk_hex || "",
-      });
-    } else if (method === "manual_ip") {
-      showManualIpDialog.value = true;
-    }
-  };
-
-  const handlePairExternally = async (method: string) => {
-    if (method === "wormhole") {
-      // Audit finding KYP-2026-02 (F6): generate_wormhole_code now returns a
-      // typed FeatureUnavailable error — the renderer no longer calls it and
-      // must not fake a QR. Surface the honest state instead of pretending
-      // success (ConnectivityManager also disables this pairing option).
-      alert(
-        "Magic Wormhole pairing is unavailable in this build (feature not compiled in). Use Tor Onion or a local pairing method instead."
-      );
-      return;
-    }
-    remoteMethod.value = method;
-    remoteActive.value = true;
-    if (method === "tor") {
       try {
-        // Tier-2 destructive command — single-use user-gesture token
-        // (audit finding #20).
-        const token = await invoke<string>("request_privilege_token", {
-          action: "create_tor_onion",
-        });
-        const onion = await invoke<any>("create_tor_onion", { token });
-        if (onion.onion_address) {
-          await buildPairingQr({
-            method: "tor",
-            onion: onion.onion_address,
-            auth_key: onion.auth_key,
-            pqc_pub: keyPair.value?.mlkem_pk_hex || "",
-            x25519_pub: keyPair.value?.x25519_pk_hex || "",
-          });
-        }
+        await invoke("start_ondemand_mdns_discovery");
       } catch (e) {
-        console.error("Tor onion creation failed:", e);
+        console.warn("On-demand mDNS skipped:", e);
       }
     }
   };
 
-  const submitManualPairing = async () => {
-    const ip = manualIpInput.value.trim();
-    if (!ip) return;
-    // Audit finding #13: any failure (e.g. no cert hash for the QR) must not
-    // leave half-updated UI state or an unhandled rejection — surface it and
-    // keep the dialog open so the user can retry.
-    try {
-      await buildPairingQr({
-        method: "manual_ip",
-        host: ip,
-        port: parseInt(manualPortInput.value) || 9876,
-        pqc_pub: keyPair.value?.mlkem_pk_hex || "",
-        x25519_pub: keyPair.value?.x25519_pk_hex || "",
-      });
-      showManualIpDialog.value = false;
-    } catch (e) {
-      console.error("Manual pairing QR build failed:", e);
-      alert("Pairing QR could not be built: " + e);
-    }
+  const handlePairExternally = async (_method: string) => {
+    remoteMethod.value = "iroh PQC Relay";
+    remoteActive.value = true;
+    const meshStatus = await invoke<{ endpoint_id: string; relay_url: string; direct_addrs: string[] }>(
+      "get_mesh_node_status"
+    );
+    await buildPairingQr({
+      method: "iroh",
+      endpoint_id: meshStatus.endpoint_id,
+      relay_url: meshStatus.relay_url,
+      direct_addrs: [],
+      name: deviceName.value,
+      pqc_pub: keyPair.value?.mlkem_pk_hex || "",
+      x25519_pub: keyPair.value?.x25519_pk_hex || "",
+    });
   };
 
 
@@ -380,20 +330,15 @@ export function usePairing(deps: PairingDeps) {
   };
 
   return {
-    // Pairing-specific refs
-    manualIpInput,
-    manualPortInput,
     showFirewallModal,
     firewallStatus,
     firewallBusy,
     firewallResult,
     attemptCount,
 
-    // Handlers
     handleCompletePairing,
     handlePairLocally,
     handlePairExternally,
-    submitManualPairing,
     confirmSas,
     rejectSas,
     triggerConnectionAttempt,

@@ -1,0 +1,13 @@
+[Unit]
+Description=KyberPipe Secure Phone Link Daemon
+Documentation=https://github.com/brilliafy/kyberpipe
+After=network.target graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.cargo/bin/kyberpipe stream
+Restart=always
+RestartSec=5s
+
+[Install]
+WantedBy=default.target

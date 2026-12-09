@@ -4,6 +4,7 @@ members = [
     "desktop-app/src-tauri",
     "kyberpipe-cli"
 ]
+exclude = ["fuzz"]
 resolver = "2"
 
 [profile.dev]
@@ -24,3 +25,4 @@ debug = 0
 # panicking) still aborts — that is unrecoverable by definition.
 [profile.release]
 panic = "unwind"
+overflow-checks = true

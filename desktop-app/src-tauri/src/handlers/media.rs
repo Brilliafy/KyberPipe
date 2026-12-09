@@ -13,50 +13,50 @@ use super::decrypt_json_payload;
 /// forwarded media update. Decryption goes through the same
 /// [`decrypt_json_payload`] helper as clipboard/SMS.
 pub(crate) async fn handle_media(body: Vec<u8>, peer_id: String, s: Arc<AppState>) -> Vec<u8> {
+    #[derive(serde::Deserialize)]
+    struct MediaActionPayload {
+        #[serde(default)]
+        title: String,
+        #[serde(default)]
+        index: u32,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct MediaStatePayload {
+        #[serde(default)]
+        title: String,
+        #[serde(default)]
+        artist: String,
+        #[serde(default)]
+        album_art: String,
+        #[serde(default)]
+        is_playing: bool,
+        #[serde(default)]
+        actions: Vec<MediaActionPayload>,
+    }
+
     let decrypted = decrypt_json_payload(&body, &peer_id);
-    if let Some(json) = decrypted.and_then(|p| serde_json::from_str::<serde_json::Value>(&p).ok()) {
-        let title = json
-            .get("title")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string();
-        let artist = json
-            .get("artist")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string();
-        let album_art = json
-            .get("album_art")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string();
-        let is_playing = json
-            .get("is_playing")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let mut actions = vec![];
-        if let Some(act_arr) = json.get("actions").and_then(|v| v.as_array()) {
-            for act_val in act_arr {
-                let act_title = act_val
-                    .get("title")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default()
-                    .to_string();
-                let act_index = act_val
-                    .get("index")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or_default() as u32;
-                actions.push(crate::state::MediaAction {
-                    title: act_title,
-                    index: act_index,
-                });
-            }
-        }
+    if let Some(json) = decrypted.and_then(|p| {
+        crate::bounded_json::parse_bounded_json::<MediaStatePayload>(
+            p.as_bytes(),
+            crate::bounded_json::DEFAULT_MAX_JSON_BYTES,
+            crate::bounded_json::DEFAULT_MAX_JSON_DEPTH,
+        )
+        .ok()
+    }) {
+        let actions = json
+            .actions
+            .into_iter()
+            .map(|act| crate::state::MediaAction {
+                title: act.title,
+                index: act.index,
+            })
+            .collect();
         s.set_media_state(crate::state::MediaState {
-            title,
-            artist,
-            album_art,
-            is_playing,
+            title: json.title,
+            artist: json.artist,
+            album_art: json.album_art,
+            is_playing: json.is_playing,
             actions,
         });
     } else if !body.is_empty() {

@@ -1,7 +1,9 @@
 use super::KyberError;
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use hkdf::Hkdf;
-use hmac::{Hmac, Mac};
+use hkdf::hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
+use zeroize::Zeroizing;
 
 /// Keyed-HMAC type alias.
 type HmacSha256 = Hmac<Sha256>;
@@ -36,10 +38,10 @@ pub(crate) fn compute_secret_hash(master_secret: &[u8]) -> [u8; 32] {
 /// `verify_key` (embedded in every share) binds the whole share set together
 /// and rejects cross-split substitution — shares from different splits carry
 /// different keys.
-pub(crate) fn derive_share_mac_key(verify_key: &[u8; 32]) -> [u8; 32] {
+pub(crate) fn derive_share_mac_key(verify_key: &[u8; 32]) -> Zeroizing<[u8; 32]> {
     let hk = Hkdf::<Sha256>::new(Some(b"kyberpipe-shamir-hmac-v2"), verify_key);
-    let mut okm = [0u8; 32];
-    let _ = hk.expand(b"share-integrity", &mut okm);
+    let mut okm = Zeroizing::new([0u8; 32]);
+    let _ = hk.expand(b"share-integrity", &mut *okm);
     okm
 }
 
@@ -59,8 +61,8 @@ fn mac_input(share: &ShamirShare) -> Vec<u8> {
 /// Keyed HMAC-SHA256 integrity tag for a share, keyed by the per-split PUBLIC
 /// verification key.
 pub(crate) fn compute_share_mac(verify_key: &[u8; 32], share: &ShamirShare) -> [u8; 32] {
-    let mut mac = HmacSha256::new_from_slice(&derive_share_mac_key(verify_key))
-        .expect("HMAC key is 32 bytes");
+    let mac_key = derive_share_mac_key(verify_key);
+    let mut mac = HmacSha256::new_from_slice(&*mac_key).expect("HMAC key is 32 bytes");
     mac.update(&mac_input(share));
     mac.finalize().into_bytes().into()
 }
@@ -271,20 +273,36 @@ pub fn reconstruct_secret_shamir(shares: &[Vec<u8>], k: usize) -> Result<Vec<u8>
             "Insufficient shares to reconstruct secret".into(),
         ));
     }
-    let secret_len = shares[0].len() - 2;
-    if secret_len == 0 {
+    if shares[0].len() <= 2 {
         return Err(KyberError::CryptoError("Share data too short".into()));
     }
-    // Validate all shares have consistent length
+    let embedded_k = shares[0][1] as usize;
+    if embedded_k != k {
+        return Err(KyberError::CryptoError(format!(
+            "Threshold parameter mismatch: shares require threshold {embedded_k}, but k={k} requested"
+        )));
+    }
+    // Validate all shares have consistent length and threshold
     for share in shares {
         if share.len() != shares[0].len() {
             return Err(KyberError::CryptoError(
                 "Share length mismatch — shares must be from the same split".into(),
             ));
         }
+        if share[1] as usize != embedded_k {
+            return Err(KyberError::CryptoError(
+                "Share threshold mismatch — shares must be from the same split".into(),
+            ));
+        }
     }
-    // Validate distinct x coordinates — duplicate x causes division-by-zero in GF(256)
+    // Validate distinct and non-zero x coordinates — duplicate x causes division-by-zero,
+    // and x=0 evaluates f(0) which is reserved for the secret itself.
     let mut x_coords: Vec<u8> = shares.iter().take(k).map(|s| s[0]).collect();
+    if x_coords.contains(&0) {
+        return Err(KyberError::CryptoError(
+            "Invalid x coordinate: 0 is reserved for secret evaluation in Shamir sharing".into(),
+        ));
+    }
     x_coords.sort();
     for i in 1..x_coords.len() {
         if x_coords[i] == x_coords[i - 1] {
@@ -293,6 +311,7 @@ pub fn reconstruct_secret_shamir(shares: &[Vec<u8>], k: usize) -> Result<Vec<u8>
             ));
         }
     }
+    let secret_len = shares[0].len() - 2;
     let mut secret = Vec::with_capacity(secret_len);
 
     for byte_idx in 0..secret_len {
@@ -329,7 +348,9 @@ pub fn split_secret_shamir_with_meta(
     // binds the split together (a share from a different split fails the MAC
     // because its key differs).
     let mut verify_key = [0u8; 32];
-    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut verify_key);
+    SystemRandom::new()
+        .fill(&mut verify_key)
+        .map_err(|_| KyberError::CryptoError("CSPRNG failure".into()))?;
     let mut result = Vec::with_capacity(n);
     for (i, data) in shares.into_iter().enumerate() {
         let share = ShamirShare {
@@ -406,6 +427,12 @@ pub fn reconstruct_shamir_with_meta(
     let secret_hash = subset[0].secret_hash;
     let verify_key = subset[0].verify_key;
     let threshold = subset[0].threshold;
+    if threshold as usize != k {
+        return Err(KyberError::CryptoError(format!(
+            "Threshold parameter mismatch: shares require threshold {}, but {} shares provided",
+            threshold, k
+        )));
+    }
     for share in subset {
         if share.secret_hash != secret_hash || share.verify_key != verify_key {
             return Err(KyberError::CryptoError(
@@ -546,5 +573,34 @@ mod tests {
             reconstruct_shamir_with_meta(&set, 2).is_err(),
             "adaptive forgery must be caught by the secret-hash backstop"
         );
+    }
+
+    #[test]
+    fn test_short_shares_rejected_without_underflow() {
+        let shares = vec![vec![1], vec![2]];
+        assert!(reconstruct_secret_shamir(&shares, 2).is_err());
+        let empty_shares = vec![vec![], vec![]];
+        assert!(reconstruct_secret_shamir(&empty_shares, 2).is_err());
+        let two_byte_shares = vec![vec![1, 2], vec![2, 3]];
+        assert!(reconstruct_secret_shamir(&two_byte_shares, 2).is_err());
+    }
+
+    #[test]
+    fn test_zero_x_coordinate_rejected() {
+        let shares = vec![vec![0, 2, 42], vec![1, 2, 43]];
+        assert!(reconstruct_secret_shamir(&shares, 2).is_err());
+    }
+
+    #[test]
+    fn test_threshold_mismatch_rejected() {
+        let secret = b"threshold-test-secret";
+        #[allow(deprecated)]
+        let shares = split_secret_shamir(secret, 3, 4).unwrap();
+        // Requesting reconstruction with k=2 on shares created with k=3 must fail.
+        assert!(reconstruct_secret_shamir(&shares[0..2], 2).is_err());
+        // Differing threshold bytes across shares must fail.
+        let mut mixed = vec![shares[0].clone(), shares[1].clone()];
+        mixed[1][1] = 2;
+        assert!(reconstruct_secret_shamir(&mixed, 3).is_err());
     }
 }

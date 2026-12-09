@@ -93,6 +93,7 @@ impl PairingService {
     pub fn get_pairing_generation(&self) -> u64 {
         lock_state(&self.inner).attempt_generation
     }
+    #[cfg(test)]
     pub fn get_sas_code(&self) -> String {
         lock_state(&self.inner).sas_code.clone()
     }
@@ -138,7 +139,7 @@ impl PairingService {
     /// with no nonce is rejected outright instead of bypassing the gate.
     pub fn issue_fresh_nonce(&self) -> String {
         let mut bytes = [0u8; 16];
-        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut bytes);
+        rand::fill(&mut bytes);
         let nonce = hex::encode(bytes);
         self.set_pending_pairing_nonce(nonce.clone());
         nonce
@@ -166,6 +167,7 @@ impl PairingService {
     pub fn set_paired_client_cert_hash(&self, hash: String) {
         lock_state(&self.inner).paired_client_cert_hash = hash;
     }
+    #[allow(dead_code)]
     pub fn get_paired_peer_ip(&self) -> String {
         lock_state(&self.inner).paired_peer_ip.clone()
     }

@@ -150,6 +150,19 @@ pub fn block_on_io<F: Future>(fut: F) -> F::Output {
         .block_on(fut)
 }
 
+/// Spawn a future on the IO runtime. Can be called from any thread without blocking.
+pub fn spawn_on_io<F>(fut: F) -> tokio::task::JoinHandle<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    let guard = IO_RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .as_ref()
+        .expect("IO runtime was shut down (shutdown_io_runtime)")
+        .spawn(fut)
+}
+
 /// Shut down the IO runtime. TEST/TEARDOWN ONLY: the runtime is a process-wide
 /// LazyLock; calling this in production would break the accept loop. The e2e
 /// test calls it after the dispatch loop stops so the test process can exit

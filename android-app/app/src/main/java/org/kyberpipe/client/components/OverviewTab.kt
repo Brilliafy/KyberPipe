@@ -20,7 +20,6 @@ fun OverviewTab(
     onNavigateToClipboard: () -> Unit,
     onNavigateToNotifications: () -> Unit,
     onNavigateToSettings: () -> Unit,
-    onPairMockDevice: (String) -> Unit,
     pairingConfigInput: String = "",
     onPairingConfigChange: (String) -> Unit = {},
     onTriggerHandshake: () -> Unit = {}
@@ -32,7 +31,6 @@ fun OverviewTab(
             pairingConfigInput = pairingConfigInput,
             onPairingConfigChange = onPairingConfigChange,
             onTriggerHandshake = onTriggerHandshake,
-            onPairMockDevice = onPairMockDevice
         )
     } else {
         OverviewPairedSection(

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Service
+ServiceTypes=KonqPopupMenu/Plugin
+MimeType=all/allfiles;
+Actions=kyberpipeSend;
+X-KDE-Priority=TopLevel
+
+[Desktop Action kyberpipeSend]
+Name=Send to phone via KyberPipe
+Icon=preferences-system-bluetooth
+Exec=kyberpipe send-file %U

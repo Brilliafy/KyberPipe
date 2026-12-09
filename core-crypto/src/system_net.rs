@@ -1,13 +1,12 @@
 /// Get the system's local IP address by connecting to a known external UDP endpoint.
 pub fn get_system_local_ip() -> String {
-    if let Ok(socket) = std::net::UdpSocket::bind("0.0.0.0:0") {
-        if socket.connect("8.8.8.8:80").is_ok() {
-            if let Ok(addr) = socket.local_addr() {
-                let ip = addr.ip().to_string();
-                if !ip.is_empty() && ip != "0.0.0.0" {
-                    return ip;
-                }
-            }
+    if let Ok(socket) = std::net::UdpSocket::bind("0.0.0.0:0")
+        && socket.connect("8.8.8.8:80").is_ok()
+        && let Ok(addr) = socket.local_addr()
+    {
+        let ip = addr.ip().to_string();
+        if !ip.is_empty() && ip != "0.0.0.0" {
+            return ip;
         }
     }
     String::new()

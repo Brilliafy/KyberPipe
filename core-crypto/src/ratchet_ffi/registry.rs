@@ -207,18 +207,18 @@ where
             })?
             .clone()
     }; // Map lock dropped here — crypto ops run without holding it
-       // Detect poisoned mutex — if a previous thread panicked while holding the lock,
-       // the ratchet state may be corrupted. Remove the session and return an error
-       // rather than silently operating on potentially invalid key material.
-    let result = match session_arc.lock() {
+    // Detect poisoned mutex — if a previous thread panicked while holding the lock,
+    // the ratchet state may be corrupted. Remove the session and return an error
+    // rather than silently operating on potentially invalid key material.
+
+    match session_arc.lock() {
         Ok(mut session) => f(&mut session),
         Err(_poisoned) => Err(KyberError::CryptoError(format!(
             "Ratchet session for peer '{}' was corrupted (mutex poisoned). \
                  Session is marked for re-initialization — do not use until re-paired.",
             peer_identity
         ))),
-    };
-    result
+    }
 }
 
 pub fn ratchet_export_session_impl(peer_identity: &str) -> Result<Option<Vec<u8>>, KyberError> {
@@ -268,10 +268,11 @@ pub fn ratchet_export_session_wrapped_impl(
     };
     // Fresh random 96-bit nonce per export — never reused.
     let mut nonce = [0u8; 12];
-    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut nonce);
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut nonce)
+        .map_err(|_| KyberError::CryptoError("CSPRNG failure".into()))?;
     let mut key_arr = [0u8; 32];
     key_arr.copy_from_slice(wrap_key);
-    let ct = crate::crypto::encrypt_chacha20(&key_arr, &nonce, &snap_bytes, &[])?;
+    let ct = crate::crypto::encrypt_adaptive(&key_arr, &nonce, &snap_bytes, &[])?;
     use zeroize::Zeroize;
     key_arr.zeroize();
     // AUDIT #14: wipe the plaintext snapshot buffer now that it has been
@@ -389,21 +390,26 @@ pub fn ratchet_session_watermark_impl(
 pub fn ratchet_snapshot_watermark_impl(
     data: &[u8],
 ) -> Result<Option<RatchetWatermark>, KyberError> {
-    let v: serde_json::Value =
+    #[derive(serde::Deserialize)]
+    struct PartialSnapshotWatermark {
+        ratchet_generation: Option<u64>,
+        send_message_count: Option<u64>,
+        recv_message_count: Option<u64>,
+        #[serde(default)]
+        pairing_epoch: u64,
+    }
+    let v: PartialSnapshotWatermark =
         serde_json::from_slice(data).map_err(|e| KyberError::SerializationError(e.to_string()))?;
-    let Some(gen) = v.get("ratchet_generation").and_then(|g| g.as_u64()) else {
+    let (Some(generation), Some(send), Some(recv)) = (
+        v.ratchet_generation,
+        v.send_message_count,
+        v.recv_message_count,
+    ) else {
         return Ok(None);
     };
-    let Some(send) = v.get("send_message_count").and_then(|g| g.as_u64()) else {
-        return Ok(None);
-    };
-    let Some(recv) = v.get("recv_message_count").and_then(|g| g.as_u64()) else {
-        return Ok(None);
-    };
-    let epoch = v.get("pairing_epoch").and_then(|g| g.as_u64()).unwrap_or(0);
     Ok(Some(RatchetWatermark {
-        pairing_epoch: epoch,
-        ratchet_generation: gen as u32,
+        pairing_epoch: v.pairing_epoch,
+        ratchet_generation: generation as u32,
         send_message_count: send,
         recv_message_count: recv,
     }))
@@ -461,7 +467,8 @@ fn import_watermark_guard(
     if !snap_wm.dominates_or_equals(&live_wm) {
         tracing::warn!(
             "[Import] Refusing snapshot for {peer_identity}: live watermark {:?} is not dominated by snapshot watermark {:?} — component-wise rollback guard refuses the import (audit finding #1)",
-            live_wm, snap_wm,
+            live_wm,
+            snap_wm,
         );
         return Ok(true);
     }

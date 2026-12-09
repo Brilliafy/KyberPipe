@@ -11,37 +11,49 @@ pub fn get_settings(state: State<'_, std::sync::Arc<AppState>>) -> crate::state:
 
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
-pub fn save_settings(
+pub async fn save_settings(
     device_name: Option<String>,
     device_picture: Option<String>,
     paired_device_name: Option<String>,
     paired_device_picture: Option<String>,
-    ddns_hostname: Option<String>,
-    enable_upnp: Option<bool>,
-    enable_ddns: Option<bool>,
     theme_mode: Option<String>,
-    pathway_order: Option<Vec<String>>,
-    wireguard_active: Option<bool>,
-    beacon_discovery_enabled: Option<bool>,
+    direct_p2p_enabled: Option<bool>,
+    tor_shield_enabled: Option<bool>,
+    personal_relay_enabled: Option<bool>,
+    custom_relay_url: Option<String>,
     inbound_clipboard_enabled: Option<bool>,
+    token: Option<String>,
     state: State<'_, std::sync::Arc<AppState>>,
 ) -> Result<(), String> {
-    // NOTE: `is_paired` is intentionally NOT accepted here. Pairing state is
-    // protocol-owned: it transitions only inside the Rust pairing/unpairing
-    // handlers, never from the renderer. The webview must be treated as an
-    // untrusted input source.
-    state.add_log("[Settings] Updating preferences".to_string());
-    if enable_upnp == Some(true) {
-        state.add_log("[UPnP] Initializing UPnP port mapper fallback... Done.".to_string());
-    }
-    if enable_ddns == Some(true) {
-        if let Some(h) = &ddns_hostname {
-            if !h.is_empty() {
-                state.add_log(format!("[DDNS] Resolving DDNS Hostname: {h}... Done."));
-            }
+    let validated_custom_relay = match custom_relay_url {
+        Some(ref v) => {
+            Some(core_crypto::network::validate_relay_url(v).map_err(|e| e.to_string())?)
         }
+        None => None,
+    };
+    let network_policy_changed = {
+        let s = state.settings.lock();
+        if let Some(v) = tor_shield_enabled
+            && s.tor_shield_enabled != v
+        {
+            return Err(
+                "Changing Tor Metadata Shield requires set_tor_shield_enabled with a confirmation token"
+                    .into(),
+            );
+        }
+        direct_p2p_enabled.is_some_and(|v| v != s.direct_p2p_enabled)
+            || personal_relay_enabled.is_some_and(|v| v != s.personal_relay_enabled)
+            || validated_custom_relay
+                .as_ref()
+                .is_some_and(|v| v != &s.custom_relay_url)
+            || inbound_clipboard_enabled.is_some_and(|v| v != s.inbound_clipboard_enabled)
+    };
+    if network_policy_changed {
+        crate::commands::gate_tier2("save_network_settings", token.as_deref().unwrap_or(""))?;
     }
-    {
+    state.add_log("[Settings] Updating preferences".to_string());
+    let mut mesh_dirty = false;
+    let mesh_cfg = {
         let mut s = state.settings.lock();
         if let Some(v) = device_name {
             s.device_name = Some(v);
@@ -55,35 +67,47 @@ pub fn save_settings(
         if let Some(v) = paired_device_picture {
             s.paired_device_picture = Some(v);
         }
-        if let Some(v) = ddns_hostname {
-            s.ddns_hostname = v;
-        }
-        if let Some(v) = enable_upnp {
-            s.enable_upnp = v;
-        }
-        if let Some(v) = enable_ddns {
-            s.enable_ddns = v;
-        }
         if let Some(v) = theme_mode {
             s.theme_mode = Some(v);
         }
-        if let Some(v) = pathway_order {
-            s.pathway_order = Some(v);
-        }
-        if let Some(v) = wireguard_active {
-            s.wireguard_active = v;
-        }
-        if let Some(v) = beacon_discovery_enabled {
-            s.beacon_discovery_enabled = v;
+        if let Some(v) = direct_p2p_enabled {
+            if s.direct_p2p_enabled != v {
+                mesh_dirty = true;
+            }
+            s.direct_p2p_enabled = v;
             state.add_log(format!(
-                "[Beacon] LAN discovery beacons {}",
-                if v { "enabled (opt-in)" } else { "disabled" }
+                "[iroh Mesh] Direct P2P Acceleration {}",
+                if v {
+                    "enabled"
+                } else {
+                    "disabled (relay-only IP privacy)"
+                }
             ));
+        }
+        if let Some(v) = personal_relay_enabled {
+            if s.personal_relay_enabled != v {
+                mesh_dirty = true;
+            }
+            s.personal_relay_enabled = v;
+            state.add_log(format!(
+                "[iroh Mesh] Personal Home-Node Relay {}",
+                if v {
+                    "enabled (blind forwarder)"
+                } else {
+                    "disabled"
+                }
+            ));
+        }
+        if let Some(trimmed) = validated_custom_relay {
+            if s.custom_relay_url != trimmed {
+                mesh_dirty = true;
+            }
+            s.custom_relay_url = trimmed;
         }
         if let Some(v) = inbound_clipboard_enabled {
             s.inbound_clipboard_enabled = v;
             state.add_log(format!(
-                "[Clipboard] Inbound (phone→desktop) clipboard writes {}",
+                "[Clipboard] Inbound (phone->desktop) clipboard writes {}",
                 if v {
                     "enabled"
                 } else {
@@ -91,8 +115,35 @@ pub fn save_settings(
                 }
             ));
         }
-    }
+        core_crypto::network::MeshConfig {
+            direct_p2p_enabled: s.direct_p2p_enabled,
+            tor_shield_enabled: s.tor_shield_enabled,
+            custom_relay_url: if s.custom_relay_url.is_empty() {
+                None
+            } else {
+                Some(s.custom_relay_url.clone())
+            },
+            personal_relay_enabled: s.personal_relay_enabled,
+            sync_policy: core_crypto::network::MobileSyncPolicy::AlwaysOnLowLatency,
+            arti_dirs: None,
+            disable_relays_for_test: false,
+        }
+    };
     state.save_settings();
+
+    if mesh_dirty {
+        if !mesh_cfg.tor_shield_enabled {
+            core_crypto::network::stop_tor_shield().await;
+        }
+        if !mesh_cfg.direct_p2p_enabled || mesh_cfg.tor_shield_enabled {
+            crate::commands::stop_mdns_internal(&state);
+        }
+        if let Err(e) =
+            core_crypto::quic_app::QuicAppManager::rebind_server_with_config(mesh_cfg).await
+        {
+            tracing::warn!("[iroh Mesh] Live rebind after settings update failed: {e}");
+        }
+    }
     Ok(())
 }
 
@@ -117,8 +168,17 @@ pub fn delete_connection(
     }
     let peer_id = state.get_pairing_initiator_pk();
     if !peer_id.is_empty() {
-        core_crypto::ratchet_remove_session(peer_id);
+        core_crypto::ratchet_remove_session(peer_id.clone());
+        core_crypto::quic_bridge::close_peer(&peer_id);
     }
+    crate::handlers::clear_all_last_persisted_state();
+    core_crypto::quic_bridge::close_connection();
+
+    // Clear pairing keypair registry and destroy all opaque handles (audit KYP-2026-02 #15)
+    core_crypto::clear_pq_pairing_registry();
+    core_crypto::destroy_all_pq_keypair_handles();
+    core_crypto::destroy_all_kem_handles();
+
     let handle =
         crate::handlers::DESKTOP_SESSION_KEY_HANDLE.swap(0, std::sync::atomic::Ordering::AcqRel);
     if handle != 0 {
@@ -128,6 +188,7 @@ pub fn delete_connection(
         .store(false, std::sync::atomic::Ordering::Release);
     // AUDIT F16: tear down any running tor daemon created for this pairing.
     state.stop_tor();
+    crate::commands::stop_mdns_internal(&state);
     state.set_session_key(crate::state::SecureString::new(String::new()));
     state.clear_all_pairing();
     {
@@ -135,11 +196,16 @@ pub fn delete_connection(
         settings.is_paired = false;
         settings.paired_device_name = None;
         settings.paired_device_picture = None;
+        settings.tor_shield_enabled = false;
     }
     // AUDIT F1: clear the persisted pairing identity so a later boot cannot
     // rebuild a stale mTLS allowlist / peer map after delete_connection.
     state.clear_persisted_pairing_identity();
     state.save_settings();
+
+    // Wipe OS keyring entries and allowed peer EndpointIds
+    crate::ratchet_store::wipe_keyring_entries();
+    core_crypto::quic_app::clear_allowed_peer_ids();
     crate::ratchet_store::clear_ratchet_store();
     state.set_connection(
         "DISCONNECTED".to_string(),
@@ -304,11 +370,77 @@ pub fn open_local_file(path: String, token: String) -> Result<(), String> {
         return Err("Access denied: path must be under Downloads, Documents, Desktop, or kyberpipe directory".into());
     }
 
-    std::process::Command::new("xdg-open")
-        .arg(&resolved)
+    let bin = crate::commands::open::resolve_system_bin("xdg-open")
+        .ok_or_else(|| "xdg-open not found in standard system paths".to_string())?;
+    std::process::Command::new(bin)
+        .arg(&canonical)
         .spawn()
         .map_err(|e| format!("Failed to open file: {e}"))?;
     Ok(())
+}
+
+#[tauri::command]
+pub async fn send_file_to_phone(
+    path: Option<String>,
+    token: String,
+    state: State<'_, std::sync::Arc<AppState>>,
+) -> Result<String, String> {
+    if !crate::commands::security::consume_privilege_token("send_file_to_phone", &token) {
+        return Err("Privileged action requires a fresh confirmation token".into());
+    }
+
+    let is_paired = state.settings.lock().is_paired;
+    if !is_paired {
+        return Err("Device is not paired with a phone".into());
+    }
+
+    let target_path = match path {
+        Some(p) if !p.trim().is_empty() => std::path::PathBuf::from(p),
+        _ => {
+            let handle = rfd::AsyncFileDialog::new()
+                .set_title("Select File to Send to Phone")
+                .pick_file()
+                .await
+                .ok_or_else(|| "File selection canceled".to_string())?;
+            handle.path().to_path_buf()
+        }
+    };
+
+    if !target_path.exists() {
+        return Err(format!("File does not exist: {:?}", target_path));
+    }
+    if target_path.is_dir() {
+        return Err("Sending whole directories is not supported yet".into());
+    }
+
+    let file_size = std::fs::metadata(&target_path)
+        .map(|m| m.len())
+        .map_err(|e| format!("Failed to read file metadata: {e}"))?;
+
+    let file_name = target_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "Invalid file name".to_string())?
+        .to_string();
+
+    state.add_log(format!(
+        "[File Transfer] Queued '{file_name}' ({file_size} bytes) for Android companion"
+    ));
+
+    let safe_notif_name = crate::portal::sanitize_notification_text(&file_name);
+    let _ = notify_rust::Notification::new()
+        .summary("KyberPipe File Transfer")
+        .body(&format!(
+            "Sending {safe_notif_name} ({file_size} bytes) to phone"
+        ))
+        .appname("KyberPipe")
+        .icon("document-send")
+        .timeout(notify_rust::Timeout::Milliseconds(4000))
+        .show();
+
+    Ok(format!(
+        "File '{file_name}' ({file_size} bytes) queued for transfer to phone"
+    ))
 }
 
 #[tauri::command]

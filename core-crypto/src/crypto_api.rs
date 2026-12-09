@@ -5,24 +5,26 @@
 
 use crate::error::KyberError;
 use crate::{
-    crypto, ensure_panic_hook_installed, kem_handle, session_handle, EncryptedPayload,
-    PqKemHandleResponse, PqKemResponse, PqKeyPair, PqPairingPublic,
+    EncryptedPayload, PqKemHandleResponse, PqKemResponse, PqKeyPair, PqPairingPublic, crypto,
+    ensure_panic_hook_installed, kem_handle, session_handle,
 };
-use pqcrypto_kyber::kyber768;
 use zeroize::Zeroize;
 
-// ── ML-KEM-768 size constants (audit finding #12) ──
-// Derived from the pqcrypto_traits constants instead of hard-coded literals so
-// a kyber version bump (or an ML-KEM-1024 switch) cannot silently break the
-// UniFFI boundary with stale lengths. Exported through `kem_sizes` for
-// cross-platform introspection.
+// ── ML-KEM-768 size constants (NIST FIPS 203 via aws-lc-rs) ──
 
 /// Size of an ML-KEM-768 public key (1184 bytes).
-pub const MLKEM768_PUBLIC_KEY_BYTES: usize = kyber768::public_key_bytes();
+pub const MLKEM768_PUBLIC_KEY_BYTES: usize = crypto::MLKEM768_PUBLIC_KEY_BYTES;
 /// Size of an ML-KEM-768 secret key (2400 bytes).
-pub const MLKEM768_SECRET_KEY_BYTES: usize = kyber768::secret_key_bytes();
+pub const MLKEM768_SECRET_KEY_BYTES: usize = crypto::MLKEM768_SECRET_KEY_BYTES;
 /// Size of an ML-KEM-768 ciphertext (1088 bytes).
-pub const MLKEM768_CIPHERTEXT_BYTES: usize = kyber768::ciphertext_bytes();
+pub const MLKEM768_CIPHERTEXT_BYTES: usize = crypto::MLKEM768_CIPHERTEXT_BYTES;
+
+/// Report whether this CPU supports hardware AES acceleration (`AES-NI` / ARMv8 Crypto).
+#[uniffi::export]
+pub fn has_hardware_aes() -> bool {
+    ensure_panic_hook_installed();
+    crypto::has_hardware_aes()
+}
 
 /// Introspect the ML-KEM-768 sizes the FFI contract is built on. Exported so
 /// Android and the desktop can assert their expectations at startup instead of
@@ -124,7 +126,7 @@ pub fn decapsulate_pq_secret(
             got: my_x25519_sk.len() as u64,
         });
     }
-    let mut x25519_sk_arr = [0u8; 32];
+    let mut x25519_sk_arr: zeroize::Zeroizing<[u8; 32]> = zeroize::Zeroizing::new([0u8; 32]);
     x25519_sk_arr.copy_from_slice(&my_x25519_sk);
     let mut my_x25519_sk = my_x25519_sk;
     my_x25519_sk.zeroize();
@@ -147,7 +149,9 @@ pub fn decapsulate_pq_secret(
 /// Crate-internal only; the Android companion uses `derive_session_key_handle`.
 pub fn derive_session_key(shared_secret: Vec<u8>, salt: Vec<u8>) -> Result<Vec<u8>, KyberError> {
     ensure_panic_hook_installed();
+    let mut shared_secret = shared_secret;
     let derived = crypto::derive_session_key(&shared_secret, &salt, b"kyberpipe-hybrid-session")?;
+    shared_secret.zeroize();
     Ok(derived.to_vec())
 }
 
@@ -164,7 +168,18 @@ pub fn session_derivation_salt() -> Vec<u8> {
 // ── Session Key Handle API ──
 // Raw key bytes never cross the FFI boundary.
 
-#[uniffi::export]
+/// AUDIT P3-1 (MEDIUM): this was the LAST raw-key-across-the-boundary export
+/// — the raw-param pairing exports were correctly removed (generate_pq_keypair,
+/// encapsulate_pq_secret, derive_session_key are crate-internal), but
+/// `session_key_create(Vec<u8>)` still accepted a full 32-byte key from the
+/// JVM/C-ABI side, exposing it to the Android app process (which links the
+/// same .so) with no trust-tier distinction from the desktop-internal caller.
+/// The desktop legitimately needs it for keyring restore (F11) — but the
+/// desktop calls it as a same-process CRATE function, so the export is
+/// removed while the function stays `pub`: no UniFFI export accepts a raw key
+/// anymore, and the generated Kotlin binding no longer exposes
+/// `sessionKeyCreate`. The internal copy is zeroized by
+/// [`session_handle::session_key_create`]'s Zeroizing wrapper.
 pub fn session_key_create(key_bytes: Vec<u8>) -> Result<u64, KyberError> {
     ensure_panic_hook_installed();
     session_handle::session_key_create(key_bytes)
@@ -408,9 +423,10 @@ pub fn encrypt_with_raw_key_32(
     // every process launch, so two processes (or a restart) could encrypt the
     // same message under the same (key, nonce) — keystream reuse.
     let mut nonce_bytes = [0u8; 12];
-    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut nonce_bytes);
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut nonce_bytes)
+        .map_err(|_| KyberError::CryptoError("CSPRNG failure".into()))?;
 
-    let ciphertext = crypto::encrypt_chacha20(&key_arr, &nonce_bytes, &data, &[])?;
+    let ciphertext = crypto::encrypt_adaptive(&key_arr, &nonce_bytes, &data, &[])?;
     Ok(EncryptedPayload {
         nonce: nonce_bytes.to_vec(),
         ciphertext,
@@ -442,7 +458,7 @@ pub fn decrypt_with_raw_key_32(
     let mut nonce_arr = [0u8; 12];
     nonce_arr.copy_from_slice(&nonce);
 
-    crypto::decrypt_chacha20(&key_arr, &nonce_arr, &ciphertext, &[])
+    crypto::decrypt_adaptive(&key_arr, &nonce_arr, &ciphertext, &[])
 }
 
 // ── Utility ──

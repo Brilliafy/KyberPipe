@@ -41,7 +41,6 @@ export function useConnection() {
 
   const showSasVerification = ref(false);
   const showPairingQr = ref(false);
-  const showManualIpDialog = ref(false);
 
   const pairingQrData = ref("");
   const pairingQrUrl = ref("");
@@ -52,23 +51,26 @@ export function useConnection() {
   const remoteActive = ref(false);
   const localPriority = ref(true);
 
+  const meshEndpointId = ref("");
+  const meshRelayUrl = ref("");
+  const torShieldActive = ref(false);
+
   const deviceName = ref("My Linux Workstation");
   const devicePicture = ref("");
   const pairedDeviceName = ref("");
   const pairedDevicePicture = ref("");
   const isPaired = ref(false);
-  const ddnsHostname = ref("");
-  const enableUpnp = ref(false);
-  const enableDdns = ref(false);
   const fileAccessGrantedDesktop = ref(false);
   const fileAccessGrantedPhone = ref(false);
-  const pathwayOrder = ref<string[]>(["mdns_lan", "wireguard_wan"]);
   const themeMode = ref("auto");
+  const directP2pEnabled = ref(true);
+  const torShieldEnabled = ref(false);
+  const personalRelayEnabled = ref(false);
+  const customRelayUrl = ref("");
 
   const mediaState = ref<MediaState | null>(null);
   const neuralAnomalyEnabled = ref(false);
   const flightRecorderEnabled = ref(false);
-  const beaconDiscoveryEnabled = ref(false);
 
   const latencyColor = computed(() => {
     const ms = currentLatency.value;
@@ -90,10 +92,25 @@ export function useConnection() {
 
   const handleMediaAction = async (actionIndex: number) => {
     try {
-      await invoke("trigger_desktop_media_action", { actionIndex });
+      // AUDIT P4-1(c)/P5-2: Tier-2 — requires a fresh native user-gesture
+      // token (the command drives a remote side effect on the phone).
+      const confirmed = window.confirm(
+        "Trigger this media action on the paired phone?"
+      );
+      if (!confirmed) return;
+      const token = await invoke<string>("request_privilege_token", {
+        action: "trigger_desktop_media_action",
+      });
+      await invoke("trigger_desktop_media_action", { actionIndex, token });
     } catch (e) {
       console.error("Failed to trigger media action:", e);
     }
+  };
+
+  let lastNetworkSnapshot = {
+    directP2pEnabled: true,
+    personalRelayEnabled: false,
+    customRelayUrl: "",
   };
 
   const loadSettings = async () => {
@@ -103,37 +120,61 @@ export function useConnection() {
       devicePicture.value = s.device_picture || "";
       pairedDeviceName.value = s.paired_device_name || "";
       pairedDevicePicture.value = s.paired_device_picture || "";
-      ddnsHostname.value = s.ddns_hostname || "";
-      enableUpnp.value = s.enable_upnp || false;
-      enableDdns.value = s.enable_ddns || false;
       isPaired.value = s.is_paired || false;
       fileAccessGrantedDesktop.value = s.file_access_granted_desktop || false;
       fileAccessGrantedPhone.value = s.file_access_granted_phone || false;
       themeMode.value = s.theme_mode || "auto";
-      pathwayOrder.value = s.pathway_order || ["mdns_lan", "wireguard_wan"];
-      beaconDiscoveryEnabled.value = s.beacon_discovery_enabled || false;
+      directP2pEnabled.value = s.direct_p2p_enabled !== false;
+      torShieldEnabled.value = s.tor_shield_enabled || false;
+      personalRelayEnabled.value = s.personal_relay_enabled || false;
+      customRelayUrl.value = s.custom_relay_url || "";
+      lastNetworkSnapshot = {
+        directP2pEnabled: directP2pEnabled.value,
+        personalRelayEnabled: personalRelayEnabled.value,
+        customRelayUrl: customRelayUrl.value.trim(),
+      };
     } catch (e) {
       console.error("Load settings error:", e);
     }
   };
 
   const saveSettings = async () => {
+    const trimmedRelay = customRelayUrl.value.trim();
+    const networkChanged =
+      directP2pEnabled.value !== lastNetworkSnapshot.directP2pEnabled ||
+      personalRelayEnabled.value !== lastNetworkSnapshot.personalRelayEnabled ||
+      trimmedRelay !== lastNetworkSnapshot.customRelayUrl;
     try {
+      let token: string | undefined;
+      if (networkChanged) {
+        token = await invoke<string>("request_privilege_token", {
+          action: "save_network_settings",
+        });
+      }
       await invoke("save_settings", {
         deviceName: deviceName.value,
         devicePicture: devicePicture.value,
         pairedDeviceName: pairedDeviceName.value,
         pairedDevicePicture: pairedDevicePicture.value,
-        ddnsHostname: ddnsHostname.value,
-        enableUpnp: enableUpnp.value,
-        enableDdns: enableDdns.value,
         themeMode: themeMode.value,
-        pathwayOrder: pathwayOrder.value,
-        wireguardActive: true,
-        beaconDiscoveryEnabled: beaconDiscoveryEnabled.value,
+        directP2pEnabled: directP2pEnabled.value,
+        torShieldEnabled: torShieldEnabled.value,
+        personalRelayEnabled: personalRelayEnabled.value,
+        customRelayUrl: customRelayUrl.value,
+        token,
       });
+      lastNetworkSnapshot = {
+        directP2pEnabled: directP2pEnabled.value,
+        personalRelayEnabled: personalRelayEnabled.value,
+        customRelayUrl: trimmedRelay,
+      };
     } catch (e) {
       console.error("Save settings error:", e);
+      if (networkChanged) {
+        directP2pEnabled.value = lastNetworkSnapshot.directP2pEnabled;
+        personalRelayEnabled.value = lastNetworkSnapshot.personalRelayEnabled;
+        customRelayUrl.value = lastNetworkSnapshot.customRelayUrl;
+      }
     }
   };
 
@@ -143,6 +184,14 @@ export function useConnection() {
       connectionStatus.value = res.status;
       connectionMethod.value = res.method;
       connectionColor.value = res.color;
+      try {
+        const mesh = await invoke<any>("get_mesh_node_status");
+        meshEndpointId.value = mesh.endpoint_id || "";
+        meshRelayUrl.value = mesh.relay_url || "";
+        torShieldActive.value = !!mesh.tor_shield_active;
+      } catch {
+        // Mesh node may still be binding on first tick
+      }
     } catch (e) {
       console.error(e);
       connectionStatus.value = "UNKNOWN";
@@ -214,7 +263,7 @@ const handleDeleteConnection = async () => {
       });
       const config = await invoke<any>("get_pairing_config", {
         hostPkHex: keyPair.value.mlkem_pk_hex,
-        wireguardPkHex: keyPair.value.x25519_pk_hex,
+        hostX25519PkHex: keyPair.value.x25519_pk_hex,
         token,
       });
       pairingConfigJson.value = JSON.stringify(config);
@@ -228,15 +277,15 @@ const handleDeleteConnection = async () => {
     currentLatency, latencyColor,
     keyPair, pairingConfigJson,
     sasCode, sasWords,
-    showSasVerification, showPairingQr, showManualIpDialog,
+    showSasVerification, showPairingQr,
     pairingQrData, pairingQrUrl,
     localMethod, remoteMethod, localActive, remoteActive, localPriority,
+    meshEndpointId, meshRelayUrl, torShieldActive,
     deviceName, devicePicture, pairedDeviceName, pairedDevicePicture,
-    isPaired, ddnsHostname, enableUpnp, enableDdns,
+    isPaired, directP2pEnabled, torShieldEnabled, personalRelayEnabled, customRelayUrl,
     fileAccessGrantedDesktop, fileAccessGrantedPhone,
-    pathwayOrder, themeMode,
+    themeMode,
     mediaState, neuralAnomalyEnabled, flightRecorderEnabled,
-    beaconDiscoveryEnabled,
     fetchMediaState, handleMediaAction, loadSettings, saveSettings,
     checkConnectionState, handleGenerateKeyPair, handleDeleteConnection,
     loadPairingConfig,

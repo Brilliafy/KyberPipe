@@ -36,7 +36,7 @@ fun PairingModals(
     // pin) makes the payload suspicious and is surfaced explicitly.
     if (state.linkPairingPending) {
         AlertDialog(
-            onDismissRequest = { state.linkPairingPending = false },
+            onDismissRequest = { state.dismissDeepLink() },
             title = { Text("Pairing initiated from a link") },
             text = {
                 Text(
@@ -52,7 +52,10 @@ fun PairingModals(
                 }) { Text("I trust this link — continue") }
             },
             dismissButton = {
-                TextButton(onClick = { state.linkPairingPending = false }) { Text("Cancel") }
+                TextButton(onClick = {
+                    state.dismissDeepLink()
+                    onClearInitialPairingConfig()
+                }) { Text("Cancel") }
             }
         )
     }
@@ -61,7 +64,7 @@ fun PairingModals(
     if (state.showFirstConnectModal) {
         val scope = rememberCoroutineScope()
         AlertDialog(
-            onDismissRequest = { state.showFirstConnectModal = false },
+            onDismissRequest = { state.rejectPendingPairing() },
             title = { Text("Verify SAS Code") },
             text = {
                 Column {
@@ -72,7 +75,9 @@ fun PairingModals(
                     )
                     Spacer(modifier = Modifier.height(15.dp))
                     Text(
-                        text = state.sasCodeDisplay,
+                        // AUDIT P4-1: the 12-character/60-bit SAS is rendered
+                        // in 4-char groups for human-typed readability.
+                        text = state.formattedSasDisplay,
                         fontSize = 32.sp,
                         fontWeight = FontWeight.Bold,
                         color = MaterialTheme.colorScheme.primary,
@@ -103,7 +108,7 @@ fun PairingModals(
                 }
             },
             dismissButton = {
-                TextButton(onClick = { state.showFirstConnectModal = false }) {
+                TextButton(onClick = { state.rejectPendingPairing() }) {
                     Text("Reject (Mismatch)", color = MaterialTheme.colorScheme.error)
                 }
             }

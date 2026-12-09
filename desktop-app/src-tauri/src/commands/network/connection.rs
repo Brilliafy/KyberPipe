@@ -1,10 +1,48 @@
-//! Connection status queries and management.
-//!
-//! Read-only state queries and connection lifecycle management.
-
 use crate::state::AppState;
 use serde::Serialize;
 use tauri::State;
+
+#[derive(Serialize)]
+pub struct MeshNodeStatus {
+    pub endpoint_id: String,
+    pub relay_url: String,
+    pub direct_addrs: Vec<String>,
+    pub direct_p2p_enabled: bool,
+    pub tor_shield_enabled: bool,
+    pub tor_shield_active: bool,
+    pub personal_relay_enabled: bool,
+    pub custom_relay_url: String,
+}
+
+#[tauri::command]
+pub fn get_mesh_node_status(state: State<'_, std::sync::Arc<AppState>>) -> MeshNodeStatus {
+    let s = state.settings.lock().clone();
+    let node = core_crypto::quic_app::get_server_mesh_node();
+    MeshNodeStatus {
+        endpoint_id: node
+            .as_ref()
+            .map(|n| n.endpoint_id_string())
+            .unwrap_or_default(),
+        relay_url: node
+            .as_ref()
+            .and_then(|n| n.relay_url_string())
+            .unwrap_or_default(),
+        direct_addrs: node
+            .as_ref()
+            .map(|n| {
+                n.direct_addrs()
+                    .into_iter()
+                    .map(|a| a.to_string())
+                    .collect()
+            })
+            .unwrap_or_default(),
+        direct_p2p_enabled: s.direct_p2p_enabled,
+        tor_shield_enabled: s.tor_shield_enabled,
+        tor_shield_active: core_crypto::network::active_tor_proxy_url().is_some(),
+        personal_relay_enabled: s.personal_relay_enabled,
+        custom_relay_url: s.custom_relay_url,
+    }
+}
 
 #[tauri::command]
 pub fn get_connection_status(state: State<'_, std::sync::Arc<AppState>>) -> String {
@@ -12,60 +50,10 @@ pub fn get_connection_status(state: State<'_, std::sync::Arc<AppState>>) -> Stri
 }
 
 #[tauri::command]
-pub fn perform_stun_hole_punch(
-    stun_host: String,
-    state: State<'_, std::sync::Arc<AppState>>,
-) -> Result<String, String> {
-    state.add_log(format!(
-        "[STUN] Initiating UDP hole punch via STUN: {stun_host}"
-    ));
-    let addr = core_crypto::perform_stun_hole_punch(stun_host).map_err(|e| e.to_string())?;
-    state.add_log(format!("[STUN] Mapped public reflexive address: {addr}"));
-
-    state.set_connection_status(format!("Connected (WAN STUN: {addr})"));
-
-    Ok(addr)
-}
-
-/// Evaluate the connection path. The Wi-Fi Direct (P2P) argument was removed
-/// from the product (audit finding #1 — the group was never actually secured
-/// and the Android join path was dead), so `wifi_direct_active` is always
-/// false; the parameter is kept only for the UniFFI signature and is ignored.
-#[tauri::command]
-pub fn evaluate_connection_status(
-    _wifi_direct_active: bool,
-    lan_active: bool,
-    public_endpoint: String,
-    state: State<'_, std::sync::Arc<AppState>>,
-) -> Result<core_crypto::ConnectionInfo, String> {
-    let info = core_crypto::evaluate_connection_hierarchy(false, lan_active, public_endpoint);
-    state.add_log(format!(
-        "[Connection Manager] Active path: {} (Tier {}, Latency {}ms)",
-        info.active_path_description, info.active_tier, info.latency_ms
-    ));
-
-    state.set_connection_status(format!("Connected ({})", info.active_path_description));
-
-    Ok(info)
-}
-
-#[derive(Serialize)]
-pub struct ConnectionStatusFull {
-    pub status: String,
-    pub method: String,
-    pub color: String,
-}
-
-#[tauri::command]
 pub fn get_connection_status_full(
     state: State<'_, std::sync::Arc<AppState>>,
-) -> ConnectionStatusFull {
-    let conn = state.get_connection();
-    ConnectionStatusFull {
-        status: conn.status,
-        method: conn.method,
-        color: conn.color,
-    }
+) -> crate::state::ConnectionState {
+    state.get_connection()
 }
 
 #[tauri::command]
@@ -74,13 +62,28 @@ pub fn set_connection_status_full(
     method: String,
     color: String,
     state: State<'_, std::sync::Arc<AppState>>,
-) {
-    let current_status = state.get_connection_status();
-    state.set_connection(status.clone(), method.clone(), color.clone());
-
-    if current_status != status {
-        state.add_log(format!(
-            "[Connection State] Changed to {status} via method {method}"
-        ));
+) -> Result<(), String> {
+    let is_paired = state.settings.lock().is_paired;
+    if is_paired && status == "DISCONNECTED" {
+        return Err(
+            "Cannot disconnect an active pairing via set_connection_status_full — use delete_connection"
+                .to_string(),
+        );
     }
+    if (status == "ACTIVE" || color == "green")
+        && (!is_paired || !core_crypto::quic_bridge::is_quic_connected())
+    {
+        return Err(
+            "Cannot report ACTIVE connection without an active paired QUIC link".to_string(),
+        );
+    }
+    if !matches!(
+        status.as_str(),
+        "DISCONNECTED" | "DISCONNECTED (No paired device)" | "WAITING FOR COMPANION" | "ACTIVE"
+    ) || !matches!(color.as_str(), "red" | "yellow" | "green")
+    {
+        return Err("Invalid connection status or color".to_string());
+    }
+    state.set_connection(status, method, color);
+    Ok(())
 }

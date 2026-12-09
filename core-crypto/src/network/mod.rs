@@ -1,43 +1,31 @@
 pub const DEFAULT_KYBERPIPE_PORT: u16 = 9876;
-pub const P2P_BEACON_PORT: u16 = 9877;
-pub const BEACON_MAGIC: &[u8] = b"KYBERPIPE_P2P_BEACON_V1";
 
-/// Default STUN endpoint used for NAT traversal.
-pub const STUN_DEFAULT: &str = "stun.l.google.com:19302";
-
-/// Fallback STUN servers if the primary is unreachable.
-pub const STUN_FALLBACK_SERVERS: &[&str] = &[
-    "stun1.l.google.com:19302",
-    "stun2.l.google.com:19302",
-    "stun3.l.google.com:19302",
-    "stun4.l.google.com:19302",
-    "stun.cloudflare.com:3478",
-];
-
-pub mod beacon;
+pub mod iroh_mesh;
+pub mod mdns;
 pub mod path_migration;
-pub mod stun;
-pub mod tls_config;
+pub mod tor_proxy;
 
-pub use beacon::*;
-pub use path_migration::*;
-pub use stun::*;
-pub use tls_config::*;
+pub use iroh_mesh::{
+    CandidateExchangePayload, IrohMeshNode, KYBERPIPE_ALPN, MAX_MESH_FRAME_BYTES, MeshConfig,
+    MeshPathInfo, MobileSyncPolicy, RelayForwardEnvelope, STREAM_CANDIDATES, STREAM_CLIPBOARD,
+    STREAM_FILE, STREAM_MEDIA, STREAM_PAIRING, STREAM_POLL, STREAM_REKEY_ACK, STREAM_RELAY_DELIVER,
+    STREAM_RELAY_FORWARD, STREAM_SMS, STREAM_UNPAIR, forward_attributed_envelope,
+    forward_blind_envelope, is_allowed_relay_inner_stream, recv_mesh_body, recv_mesh_header,
+    send_mesh_frame, validate_relay_url, verify_relay_dns_public,
+};
+pub use mdns::{
+    DiscoveredMdnsPeer, MDNS_SERVICE_TYPE, MdnsDiscoveryHandle, compute_rotating_token,
+    current_epoch_bucket, verify_rotating_token,
+};
+pub use path_migration::PathMigrationManager;
+pub use tor_proxy::{
+    ArtiTorProxy, active_tor_proxy_url, default_arti_dirs, ensure_tor_shield_started,
+    is_disallowed_ip, sanitize_proxy_url, stop_tor_shield,
+};
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_quic_server_client_configs() {
-        let (certs, key) = generate_self_signed_cert().unwrap();
-        assert!(!certs.is_empty());
-        let server_config = configure_quic_server(certs, key, false, vec![]);
-        assert!(server_config.is_ok());
-
-        let client_config = configure_quic_client(None);
-        assert!(client_config.is_ok());
-    }
 
     #[test]
     fn test_path_migration_challenge_response() {
@@ -51,13 +39,5 @@ mod tests {
             &challenge,
             "invalid-token"
         ));
-    }
-
-    #[tokio::test]
-    async fn test_stun_query() {
-        let res = query_stun_server("stun.l.google.com:19302").await;
-        if let Ok(addr) = res {
-            assert!(addr.port() > 0);
-        }
     }
 }

@@ -3,31 +3,19 @@ use crate::state::SecureString;
 use std::sync::Arc;
 
 /// Verify the connecting peer is an authenticated paired peer (AUDIT F13).
-/// The TLS-observed client certificate hash is the strong signal. The legacy
-/// check compared ONLY against the single `get_paired_client_cert_hash()`
-/// slot, so a SECOND paired device's unpair stream was silently rejected even
-/// though the stream admission layer (`is_authorized_peer_cert`) admitted it.
-/// The pairing peer IP remains the fallback for clients that did not present a
-/// cert.
-fn peer_is_authorized(s: &AppState, peer_cert_hash: &str, peer_ip: &str) -> bool {
-    // AUDIT F13: the cert may be the legacy global pairing identity OR an
-    // entry in the per-peer cert→ratchet-id map (a second paired device).
-    if s.is_authorized_peer_cert(peer_cert_hash) {
-        return true;
+/// Strictly require cryptographic client certificate hash verification (mTLS).
+/// Insecure IP-only fallback is eliminated for destructive unpair operations (CWE-287).
+fn peer_is_authorized(s: &AppState, peer_cert_hash: &str) -> bool {
+    if peer_cert_hash.is_empty() {
+        return false;
     }
-    // Fallback: bind to the IP that performed the pairing.
-    let paired_ip = s.get_paired_peer_ip();
-    if !paired_ip.is_empty() {
-        return peer_ip == paired_ip;
-    }
-    // No identity recorded for this pairing — refuse destructive operations.
-    false
+    s.is_authorized_peer_cert(peer_cert_hash)
 }
 
 pub(crate) async fn handle_unpair(s: Arc<AppState>, peer_cert_hash: String, peer_ip: String) {
     // Unpair is a destructive operation — it must only be accepted from an
     // authenticated paired peer, never from an arbitrary LAN connection.
-    if !peer_is_authorized(&s, &peer_cert_hash, &peer_ip) {
+    if !peer_is_authorized(&s, &peer_cert_hash) {
         s.add_log(format!(
             "[Pairing] Unpair rejected: unauthenticated peer (cert={}, ip={})",
             if peer_cert_hash.is_empty() {
@@ -62,10 +50,17 @@ pub(crate) async fn handle_unpair(s: Arc<AppState>, peer_cert_hash: String, peer
     if !peer_id.is_empty() {
         core_crypto::ratchet_remove_session(peer_id.clone());
         crate::ratchet_store::remove_ratchet_session_for_peer(&peer_id);
+        super::clear_last_persisted_state_for_peer(&peer_id);
+        core_crypto::quic_bridge::close_peer(&peer_id);
+    }
+    if !peer_cert_hash.is_empty() {
+        core_crypto::quic_bridge::close_peer(&peer_cert_hash);
     }
     s.remove_peer_cert_mapping(&peer_cert_hash);
 
     if is_primary {
+        super::clear_all_last_persisted_state();
+        core_crypto::quic_bridge::close_connection();
         // ── PRIMARY peer: full global teardown ─────────────────────────────
         // Audit KYP-2026-02 #15: unpair must ALSO clear the pairing keypair
         // REGISTRY (not just the in-memory AppState copy) and destroy every
@@ -81,16 +76,22 @@ pub(crate) async fn handle_unpair(s: Arc<AppState>, peer_cert_hash: String, peer
         super::IS_SESSION_KEY_AUTHENTICATED.store(false, std::sync::atomic::Ordering::Release);
         // AUDIT F16: tear down any running tor daemon on unpair — its onion
         // service was created for THIS pairing and must not outlive it.
-        s.stop_tor();
+        // Await directly instead of calling `s.stop_tor()` -> `block_on_io`,
+        // which would panic inside `IO_RUNTIME` and abort teardown mid-way.
+        s.stop_tor_async().await;
+        crate::commands::stop_mdns_internal(&s);
         // Clear all cryptographic state
         s.set_session_key(SecureString::new(String::new()));
         s.clear_all_pairing();
-        {
+        let was_tor_enabled = {
             let mut settings = s.settings.lock();
+            let tor = settings.tor_shield_enabled;
             settings.is_paired = false;
             settings.paired_device_name = None;
             settings.paired_device_picture = None;
-        }
+            settings.tor_shield_enabled = false;
+            tor
+        };
         // AUDIT F1: clear the persisted pairing identity so a later boot cannot
         // rebuild a stale mTLS allowlist / peer map after an explicit unpair.
         s.clear_persisted_pairing_identity();
@@ -103,8 +104,16 @@ pub(crate) async fn handle_unpair(s: Arc<AppState>, peer_cert_hash: String, peer
         // uses now runs here, so unpair and self-destruct share one
         // wipe_keyring contract.
         crate::ratchet_store::wipe_keyring_entries();
-        core_crypto::network::tls_config::store_tofu_cert_hash(String::new());
+        core_crypto::quic_app::clear_allowed_peer_ids();
         crate::ratchet_store::clear_ratchet_store();
+        s.set_connection_status("DISCONNECTED".to_string());
+        s.set_connection_method("None".to_string());
+        s.set_connection_color("red".to_string());
+        s.add_log("[Pairing] Primary device unpaired via QUIC — session state cleared".to_string());
+        if was_tor_enabled && core_crypto::quic_app::get_server_mesh_node().is_some() {
+            let cfg = crate::sync_server::build_server_mesh_config(&s);
+            let _ = core_crypto::quic_app::QuicAppManager::rebind_server_with_config(cfg).await;
+        }
     } else {
         // ── SECONDARY peer: keep the primary's global pairing + keyring ────
         // intact. Only this peer's session/store/watermark/mapping were removed
@@ -115,8 +124,42 @@ pub(crate) async fn handle_unpair(s: Arc<AppState>, peer_cert_hash: String, peer
         ));
     }
     s.save_settings();
-    s.set_connection_status("DISCONNECTED".to_string());
-    s.set_connection_method("None".to_string());
-    s.set_connection_color("red".to_string());
-    s.add_log("[Pairing] Unpaired via QUIC — session state cleared".to_string());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stop_tor_async_on_io_runtime_completes_without_panic() {
+        let state = Arc::new(AppState::default());
+        core_crypto::block_on_io(async {
+            state.stop_tor_async().await;
+        });
+    }
+
+    #[test]
+    fn secondary_unpair_on_io_runtime_completes_without_panic() {
+        let state = Arc::new(AppState::default());
+        {
+            let mut s = state.settings.lock();
+            s.is_paired = true;
+        }
+        state.set_paired_client_cert_hash("primary-eid".to_string());
+        state.set_pairing_initiator_pk("primary-pk".to_string());
+        state.register_peer_cert_mapping("secondary-pk", "secondary-eid");
+
+        core_crypto::block_on_io(async {
+            handle_unpair(
+                state.clone(),
+                "secondary-eid".to_string(),
+                "secondary-eid".to_string(),
+            )
+            .await;
+        });
+
+        assert!(state.settings.lock().is_paired);
+        assert!(!state.is_authorized_peer_cert("secondary-eid"));
+        assert!(state.is_authorized_peer_cert("primary-eid"));
+    }
 }

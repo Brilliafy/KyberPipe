@@ -1,6 +1,7 @@
 package org.kyberpipe.client.components
 
 import android.Manifest
+import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -70,7 +71,7 @@ import com.google.zxing.common.HybridBinarizer
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import org.kyberpipe.client.QrNative
+import org.kyberpipe.client.service.QrIsolatedDecoder
 import java.util.concurrent.Executors
 import kotlin.math.abs
 import kotlin.math.atan2
@@ -310,7 +311,7 @@ fun CameraPreview(
         imageCapture.takePicture(captureExecutor, object : ImageCapture.OnImageCapturedCallback() {
             override fun onCaptureSuccess(proxy: androidx.camera.core.ImageProxy) {
                 val rot = proxy.imageInfo.rotationDegrees
-                runFallbackDecoders(barcodeScanner, proxy, rot) { result ->
+                runFallbackDecoders(context, barcodeScanner, proxy, rot) { result ->
                     Handler(Looper.getMainLooper()).post {
                         if (!result.isNullOrEmpty()) {
                             onQrScanned(result)
@@ -706,13 +707,13 @@ fun CameraPreview(
     }
 }
 
-/// Audit finding #17: guard the manual-JNI QR decode. The native export may be
-/// missing on a misbuilt ABI (UnsatisfiedLinkError — an Error, not an
-/// Exception) or the decoder may throw on malformed buffers; a crash here takes
-/// down the camera UI. Return null ("no code") instead, matching the fallback
-/// contract. The decode itself runs on the caller's background thread (capture
-/// executor / ML Kit executor) — never the Compose main thread.
+/// Audit finding #17 + process isolation: dispatch the manual-JNI QR decode to
+/// QrDecoderService running in `android:isolatedProcess="true"` via read-only
+/// SharedMemory. A native crash or bad ABI can only terminate the disposable
+/// isolated worker and returns null ("no code") to the camera UI. Runs on the
+/// caller's background executor thread — never the Compose main thread.
 private fun guardedNativeQrDecode(
+    context: Context,
     yBytes: ByteArray,
     width: Int,
     height: Int,
@@ -720,9 +721,9 @@ private fun guardedNativeQrDecode(
     rotation: Int
 ): String? {
     return try {
-        QrNative.decodeQrCode(yBytes, width, height, stride, rotation)
+        QrIsolatedDecoder.decode(context, yBytes, width, height, stride, rotation)
     } catch (t: Throwable) {
-        Log.e("QrCodeScanner", "Native QR decode unavailable/failed: ${t.message}")
+        Log.e("QrCodeScanner", "Isolated native QR decode unavailable/failed: ${t.message}")
         null
     }
 }
@@ -748,7 +749,7 @@ private fun decodeJpegToGrayscale(jpeg: ByteArray, sampleSize: Int): Triple<Byte
     }
 }
 
-private fun runFallbackDecoders(scanner: com.google.mlkit.vision.barcode.BarcodeScanner, proxy: androidx.camera.core.ImageProxy, rot: Int, callback: (String?) -> Unit) {
+private fun runFallbackDecoders(context: Context, scanner: com.google.mlkit.vision.barcode.BarcodeScanner, proxy: androidx.camera.core.ImageProxy, rot: Int, callback: (String?) -> Unit) {
     val img = proxy.image ?: return callback(null)
     try {
         // 1. Try ML Kit on high-res media image first
@@ -762,19 +763,19 @@ private fun runFallbackDecoders(scanner: com.google.mlkit.vision.barcode.Barcode
                     callback(mlResult)
                 } else {
                     Log.d("QrCodeScanner", "Captured photo MLKit null, trying ZXing & rqrr...")
-                    runZxingAndRqrrFallback(img, proxy, rot, callback)
+                    runZxingAndRqrrFallback(context, img, proxy, rot, callback)
                 }
             }
             .addOnFailureListener {
-                runZxingAndRqrrFallback(img, proxy, rot, callback)
+                runZxingAndRqrrFallback(context, img, proxy, rot, callback)
             }
     } catch (e: Exception) {
         Log.e("QrCodeScanner", "MLKit capture error: ${e.message}", e)
-        runZxingAndRqrrFallback(img, proxy, rot, callback)
+        runZxingAndRqrrFallback(context, img, proxy, rot, callback)
     }
 }
 
-private fun runZxingAndRqrrFallback(img: android.media.Image, proxy: androidx.camera.core.ImageProxy, rot: Int, callback: (String?) -> Unit) {
+private fun runZxingAndRqrrFallback(context: Context, img: android.media.Image, proxy: androidx.camera.core.ImageProxy, rot: Int, callback: (String?) -> Unit) {
     try {
         if (img.format == 256) {
             val buf = img.planes[0].buffer
@@ -790,7 +791,7 @@ private fun runZxingAndRqrrFallback(img: android.media.Image, proxy: androidx.ca
             val fullRes = decodeJpegToGrayscale(jpeg, 1)
             if (fullRes != null) {
                 val (gray, bw, bh) = fullRes
-                val rqrrResult = guardedNativeQrDecode(gray, bw, bh, bw, rot)
+                val rqrrResult = guardedNativeQrDecode(context, gray, bw, bh, bw, rot)
                 if (!rqrrResult.isNullOrEmpty()) {
                     Log.w("QrCodeScanner", "Captured photo rqrr DECODED ${rqrrResult.length} chars")
                     return callback(rqrrResult)
@@ -804,7 +805,7 @@ private fun runZxingAndRqrrFallback(img: android.media.Image, proxy: androidx.ca
             yBuf.rewind()
             val yRaw = ByteArray(stride * proxy.height)
             yBuf.get(yRaw, 0, minOf(yBuf.remaining(), stride * proxy.height))
-            val rqrrResult = guardedNativeQrDecode(yRaw, proxy.width, proxy.height, stride, rot)
+            val rqrrResult = guardedNativeQrDecode(context, yRaw, proxy.width, proxy.height, stride, rot)
             if (!rqrrResult.isNullOrEmpty()) {
                 Log.w("QrCodeScanner", "Captured photo rqrr YUV DECODED ${rqrrResult.length} chars")
                 return callback(rqrrResult)
