@@ -1,0 +1,54 @@
+name: Scheduled Security & Dependency Audit
+
+on:
+  schedule:
+    # Run every Monday at 06:00 UTC so newly disclosed CVEs are caught even when idle.
+    - cron: '0 6 * * 1'
+  push:
+    branches: [ main ]
+    paths:
+      - '**/Cargo.toml'
+      - '**/Cargo.lock'
+      - 'desktop-app/package.json'
+      - 'desktop-app/pnpm-lock.yaml'
+      - '.cargo/audit.toml'
+      - 'deny.toml'
+  pull_request:
+    branches: [ main ]
+    paths:
+      - '**/Cargo.toml'
+      - '**/Cargo.lock'
+      - 'desktop-app/package.json'
+      - 'desktop-app/pnpm-lock.yaml'
+  workflow_dispatch:
+
+jobs:
+  rust-advisories:
+    name: Rust Security Audit & Policy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories bans sources
+
+  frontend-advisories:
+    name: Desktop Frontend pnpm Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 11
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: 'pnpm'
+          cache-dependency-path: desktop-app/pnpm-lock.yaml
+      - name: Audit frontend dependencies
+        run: |
+          cd desktop-app
+          pnpm audit --audit-level=moderate

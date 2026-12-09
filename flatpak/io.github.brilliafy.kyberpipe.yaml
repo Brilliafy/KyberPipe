@@ -11,8 +11,8 @@ finish-args:
   - --share=ipc
   - --socket=fallback-x11
   - --socket=wayland
-  # File access pipeline permissions
-  - --filesystem=xdg-downloads
+  # File access pipeline permissions (scoped strictly to KyberPipe's download subdir)
+  - --filesystem=xdg-download/KyberPipe:create
   # D-Bus talking access for system integration / clipboard mechanics
   - --talk-name=org.freedesktop.portal.Desktop
 modules:

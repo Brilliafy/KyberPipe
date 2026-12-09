@@ -190,7 +190,7 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-fn extract_http_body(response: &[u8]) -> Result<String, String> {
+pub(crate) fn extract_http_body_inner(response: &[u8]) -> Result<String, String> {
     let header_end = find_bytes(response, b"\r\n\r\n")
         .ok_or_else(|| "No HTTP body found in response".to_string())?;
     let header_str = String::from_utf8_lossy(&response[..header_end]);
@@ -218,6 +218,10 @@ fn extract_http_body(response: &[u8]) -> Result<String, String> {
     } else {
         Ok(String::from_utf8_lossy(raw_body).trim().to_string())
     }
+}
+
+fn extract_http_body(response: &[u8]) -> Result<String, String> {
+    crate::executor::run_parser_extract_http_body(response)
 }
 
 fn decode_chunked_body_bytes(raw: &[u8]) -> Result<String, String> {

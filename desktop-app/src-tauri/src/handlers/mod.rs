@@ -38,15 +38,30 @@ pub(crate) static IS_SESSION_KEY_AUTHENTICATED: std::sync::atomic::AtomicBool =
 /// TLV shape decrypts to `None` — the legacy session-key hex format
 /// (`encrypted.nonce_hex` / `encrypted.ciphertext_hex`) is a protocol violation
 /// and is NOT accepted anywhere.
-pub(crate) fn decrypt_json_payload(body: &[u8], peer_id: &str) -> Option<String> {
-    let json: serde_json::Value = serde_json::from_slice(body).ok()?;
+#[derive(serde::Deserialize)]
+struct RatchetTlvEnvelope {
+    tlv_b64: String,
+}
 
-    if !peer_id.is_empty()
-        && let Some(enc) = json.get("encrypted_ratchet")
-    {
-        let tlv_b64 = enc.get("tlv_b64").and_then(|v| v.as_str())?;
-        let bin =
-            base64::Engine::decode(&base64::engine::general_purpose::STANDARD, tlv_b64).ok()?;
+#[derive(serde::Deserialize)]
+struct EncryptedRatchetBody {
+    encrypted_ratchet: Option<RatchetTlvEnvelope>,
+}
+
+pub(crate) fn decrypt_json_payload(body: &[u8], peer_id: &str) -> Option<String> {
+    if peer_id.is_empty() {
+        return None;
+    }
+    let json = crate::bounded_json::parse_bounded_json::<EncryptedRatchetBody>(
+        body,
+        crate::bounded_json::DEFAULT_MAX_JSON_BYTES,
+        crate::bounded_json::DEFAULT_MAX_JSON_DEPTH,
+    )
+    .ok()?;
+
+    if let Some(enc) = json.encrypted_ratchet {
+        let bin = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &enc.tlv_b64)
+            .ok()?;
         match core_crypto::ratchet_decrypt_message_binary(peer_id.to_string(), bin) {
             Ok(pt) => return String::from_utf8(pt).ok(),
             Err(e) => {

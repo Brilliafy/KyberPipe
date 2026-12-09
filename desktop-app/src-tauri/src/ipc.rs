@@ -17,6 +17,12 @@ pub fn get_ipc_socket_path() -> PathBuf {
 }
 
 pub fn start_ipc_server(state: Arc<AppState>) {
+    tauri::async_runtime::spawn(run_ipc_server(state));
+}
+
+/// Bind and serve the UID-verified `kyberpipe.sock` local IPC server.
+/// Shared between the desktop Tauri app and the headless `kyberpiped` daemon.
+pub async fn run_ipc_server(state: Arc<AppState>) {
     let socket_path = get_ipc_socket_path();
     let uid = unsafe { libc::getuid() };
     if let Some(parent) = socket_path.parent()
@@ -40,60 +46,56 @@ pub fn start_ipc_server(state: Arc<AppState>) {
         let _ = std::fs::remove_file(&socket_path);
     }
 
-    tauri::async_runtime::spawn(async move {
-        eprintln!("[IPC] Binding Unix domain socket at {:?}", socket_path);
-        let listener = match UnixListener::bind(&socket_path) {
-            Ok(l) => {
-                eprintln!("[IPC] Bound Unix domain socket at {:?}", socket_path);
-                l
+    eprintln!("[IPC] Binding Unix domain socket at {:?}", socket_path);
+    let listener = match UnixListener::bind(&socket_path) {
+        Ok(l) => {
+            eprintln!("[IPC] Bound Unix domain socket at {:?}", socket_path);
+            l
+        }
+        Err(e) => {
+            eprintln!(
+                "[IPC] Failed to bind Unix domain socket at {:?}: {e}",
+                socket_path
+            );
+            return;
+        }
+    };
+
+    // Strict 0600 permissions: accessible only by this specific local user (zero-trust IPC)
+    let _ = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600));
+    let conn_semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_IPC_CLIENTS));
+
+    loop {
+        match listener.accept().await {
+            Ok((stream, _)) => {
+                // Verify peer UID via SO_PEERCRED before servicing any IPC command
+                // (closes any bind -> chmod TOCTOU race).
+                let expected_uid = unsafe { libc::getuid() };
+                match stream.peer_cred() {
+                    Ok(cred) if cred.uid() == expected_uid => {}
+                    _ => {
+                        tracing::warn!("[IPC] Rejected unauthorized local socket peer");
+                        continue;
+                    }
+                }
+                let Ok(permit) = conn_semaphore.clone().try_acquire_owned() else {
+                    tracing::warn!("[IPC] Rejected connection: concurrent client limit reached");
+                    continue;
+                };
+                let state = state.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    if let Err(e) = handle_ipc_client(stream, state).await {
+                        tracing::debug!("[IPC] Client session closed: {e}");
+                    }
+                });
             }
             Err(e) => {
-                eprintln!(
-                    "[IPC] Failed to bind Unix domain socket at {:?}: {e}",
-                    socket_path
-                );
-                return;
-            }
-        };
-
-        // Strict 0600 permissions: accessible only by this specific local user (zero-trust IPC)
-        let _ = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600));
-        let conn_semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_IPC_CLIENTS));
-
-        loop {
-            match listener.accept().await {
-                Ok((stream, _)) => {
-                    // Verify peer UID via SO_PEERCRED before servicing any IPC command
-                    // (closes any bind -> chmod TOCTOU race).
-                    let expected_uid = unsafe { libc::getuid() };
-                    match stream.peer_cred() {
-                        Ok(cred) if cred.uid() == expected_uid => {}
-                        _ => {
-                            tracing::warn!("[IPC] Rejected unauthorized local socket peer");
-                            continue;
-                        }
-                    }
-                    let Ok(permit) = conn_semaphore.clone().try_acquire_owned() else {
-                        tracing::warn!(
-                            "[IPC] Rejected connection: concurrent client limit reached"
-                        );
-                        continue;
-                    };
-                    let state = state.clone();
-                    tauri::async_runtime::spawn(async move {
-                        let _permit = permit;
-                        if let Err(e) = handle_ipc_client(stream, state).await {
-                            tracing::debug!("[IPC] Client session closed: {e}");
-                        }
-                    });
-                }
-                Err(e) => {
-                    eprintln!("[IPC] Accept failed: {e}");
-                    break;
-                }
+                eprintln!("[IPC] Accept failed: {e}");
+                break;
             }
         }
-    });
+    }
 }
 
 async fn handle_ipc_client(
@@ -136,8 +138,21 @@ async fn handle_ipc_client(
             writer.write_all(format!("{err_resp}\n").as_bytes()).await?;
             break;
         }
+        #[derive(serde::Deserialize)]
+        struct IpcRequest {
+            #[serde(default)]
+            action: String,
+            #[serde(default)]
+            payload: String,
+            #[serde(default)]
+            path: String,
+        }
         let line = raw_line.trim_end_matches(['\r', '\n']);
-        let req: serde_json::Value = match serde_json::from_str(line) {
+        let req = match crate::bounded_json::parse_bounded_json::<IpcRequest>(
+            line.as_bytes(),
+            MAX_IPC_LINE_BYTES,
+            crate::bounded_json::DEFAULT_MAX_JSON_DEPTH,
+        ) {
             Ok(v) => v,
             Err(_) => {
                 let err_resp =
@@ -147,7 +162,7 @@ async fn handle_ipc_client(
             }
         };
 
-        let action = req.get("action").and_then(|v| v.as_str()).unwrap_or("");
+        let action = req.action.as_str();
         let response = match action {
             "status" => {
                 let conn = state.get_connection();
@@ -187,7 +202,7 @@ async fn handle_ipc_client(
                 })
             }
             "send_text" => {
-                let payload = req.get("payload").and_then(|v| v.as_str()).unwrap_or("");
+                let payload = req.payload.as_str();
                 if payload.is_empty() {
                     serde_json::json!({"status": "error", "message": "Payload is empty"})
                 } else {
@@ -221,7 +236,7 @@ async fn handle_ipc_client(
                 }
             }
             "send_file" => {
-                let file_path = req.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                let file_path = req.path.as_str();
                 if !state.settings.lock().is_paired {
                     serde_json::json!({"status": "error", "message": "Device not paired"})
                 } else {
