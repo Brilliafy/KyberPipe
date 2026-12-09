@@ -250,27 +250,29 @@ impl MprisPlayer {
 }
 
 pub fn start_mpris_service(state: Arc<AppState>) {
-    tauri::async_runtime::spawn(async move {
-        let root = MprisRoot {
-            state: state.clone(),
-        };
-        let player = MprisPlayer {
-            state,
-            last_action: std::sync::Mutex::new(None),
-        };
-        let builder = zbus::connection::Builder::session()
-            .name("org.mpris.MediaPlayer2.kyberpipe")
-            .serve_at("/org/mpris/MediaPlayer2", root)
-            .serve_at("/org/mpris/MediaPlayer2", player);
+    tauri::async_runtime::spawn(run_mpris_service(state));
+}
 
-        match builder.build().await {
-            Ok(_conn) => {
-                eprintln!("[MPRIS] Registered D-Bus service org.mpris.MediaPlayer2.kyberpipe");
-                std::future::pending::<()>().await;
-            }
-            Err(e) => {
-                tracing::debug!("[MPRIS] Failed to connect to session bus: {e}");
-            }
+pub async fn run_mpris_service(state: Arc<AppState>) {
+    let root = MprisRoot {
+        state: state.clone(),
+    };
+    let player = MprisPlayer {
+        state,
+        last_action: std::sync::Mutex::new(None),
+    };
+    let builder = zbus::connection::Builder::session()
+        .name("org.mpris.MediaPlayer2.kyberpipe")
+        .serve_at("/org/mpris/MediaPlayer2", root)
+        .serve_at("/org/mpris/MediaPlayer2", player);
+
+    match builder.build().await {
+        Ok(_conn) => {
+            eprintln!("[MPRIS] Registered D-Bus service org.mpris.MediaPlayer2.kyberpipe");
+            std::future::pending::<()>().await;
         }
-    });
+        Err(e) => {
+            tracing::debug!("[MPRIS] Failed to connect to session bus: {e}");
+        }
+    }
 }

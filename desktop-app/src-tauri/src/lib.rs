@@ -1,5 +1,6 @@
 mod bounded_json;
 mod commands;
+mod daemon;
 mod executor;
 mod handlers;
 mod ipc;
@@ -8,6 +9,8 @@ mod portal;
 mod ratchet_store;
 mod state;
 mod sync_server;
+
+pub use daemon::run_headless_daemon;
 
 #[cfg(test)]
 mod e2e;
@@ -132,7 +135,7 @@ fn scrub_ips(input: &str) -> String {
     output
 }
 
-fn harden_process_security() {
+pub(crate) fn harden_process_security() {
     #[cfg(target_os = "linux")]
     unsafe {
         // Prevent same-UID ptrace / /proc/<pid>/mem inspection of key material
@@ -146,48 +149,7 @@ fn harden_process_security() {
     }
 }
 
-#[cfg_attr(mobile, tauri::mobile_entry_point)]
-pub fn run() {
-    harden_process_security();
-    // Check for sandbox/worker mode before starting the full Tauri app.
-    // These flags are used when the app re-spawns itself as a subprocess
-    // for isolated Boa JS execution.
-    let args: Vec<String> = std::env::args().collect();
-    if args.contains(&"--boa-worker".to_string()) {
-        // Persistent Boa worker mode: read JSON commands from stdin,
-        // execute scripts, write JSON results to stdout.
-        executor::run_boa_worker_loop();
-        return;
-    }
-    if args.contains(&"--boa-sandbox".to_string()) {
-        // Legacy one-shot sandbox mode: read JSON from stdin, execute, write result.
-        executor::apply_worker_rlimits();
-        use std::io::Read;
-        let mut input = Vec::new();
-        std::io::stdin()
-            .take((bounded_json::DEFAULT_MAX_JSON_BYTES + 1) as u64)
-            .read_to_end(&mut input)
-            .ok();
-        #[derive(serde::Deserialize, Default)]
-        struct BoaSandboxReq {
-            #[serde(default)]
-            script: String,
-            #[serde(default)]
-            lux: f64,
-            #[serde(default)]
-            feed: String,
-        }
-        let req = bounded_json::parse_bounded_json::<BoaSandboxReq>(
-            &input,
-            bounded_json::DEFAULT_MAX_JSON_BYTES,
-            bounded_json::DEFAULT_MAX_JSON_DEPTH,
-        )
-        .unwrap_or_default();
-        let result = executor::run_boa_sandboxed_script(&req.script, req.lux, &req.feed);
-        println!("{}", serde_json::to_string(&result).unwrap_or_default());
-        return;
-    }
-
+pub(crate) fn init_backend_state() -> std::sync::Arc<AppState> {
     setup_panic_hook();
     let state = std::sync::Arc::new(AppState::default());
 
@@ -224,23 +186,11 @@ pub fn run() {
     }
 
     // AUDIT F1 FIX: rebuild the pairing identity + TLS client-cert allowlist
-    // from persisted settings. `SettingsService::new` now LOADS settings.json
-    // (the legacy constructor discarded every persisted value on boot), and
-    // this call restores `paired_client_cert_hash`, the peer public keys and
-    // the per-peer cert→ratchet map into the pairing service, and re-seeds
-    // core-crypto's `ALLOWED_CLIENT_CERTS`. It MUST run before the QUIC server
-    // binds (`start_local_sync_server` in `.setup`) so `bind_server` builds
-    // its verifier with the restored allowlist (`required=true`) instead of an
-    // empty set that both accepts any client cert at TLS and rejects every
-    // stream at the authorization layer.
+    // from persisted settings.
     state.restore_pairing_identity();
 
     // AUDIT F11: re-create the DESKTOP session-key handle from the persisted
-    // keyring entry after a restart. The handle is a process-global AtomicU64
-    // that starts at 0 — previously it was only ever set during a live
-    // `perform_sas_confirmation`, so after ANY restart it silently dropped to
-    // 0 and every session-key decrypt path returned None (a write-only keyring
-    // entry, dead weight, and a trap for any future session_key_* user).
+    // keyring entry after a restart.
     if crate::handlers::DESKTOP_SESSION_KEY_HANDLE.load(std::sync::atomic::Ordering::Acquire) == 0
         && let Some(session_key_hex) = ratchet_store::session_key_from_keyring()
         && let Ok(sk) = hex::decode(&session_key_hex)
@@ -277,7 +227,61 @@ pub fn run() {
         }
     }
     state.save_settings();
+    state
+}
 
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    // Check for worker/daemon modes before initializing WebKitGTK or key material.
+    let args: Vec<String> = std::env::args().collect();
+    if args.contains(&"--boa-worker".to_string()) {
+        // Persistent Boa worker mode: read JSON commands from stdin,
+        // execute scripts, write JSON results to stdout.
+        executor::run_boa_worker_loop();
+        return;
+    }
+    if args.contains(&"--parser-worker".to_string()) {
+        // Isolated zero-key parser mode for untrusted inflate & HTTP body parsing.
+        executor::run_parser_worker_main();
+        return;
+    }
+    if args.contains(&"--daemon".to_string()) {
+        // Headless daemon mode (no WebKitGTK, scoped Landlock FS perimeter).
+        daemon::run_headless_daemon();
+        return;
+    }
+
+    harden_process_security();
+    if args.contains(&"--boa-sandbox".to_string()) {
+        // Legacy one-shot sandbox mode: read JSON from stdin, execute, write result.
+        executor::apply_worker_rlimits();
+        use std::io::Read;
+        let mut input = Vec::new();
+        std::io::stdin()
+            .take((bounded_json::DEFAULT_MAX_JSON_BYTES + 1) as u64)
+            .read_to_end(&mut input)
+            .ok();
+        #[derive(serde::Deserialize, Default)]
+        struct BoaSandboxReq {
+            #[serde(default)]
+            script: String,
+            #[serde(default)]
+            lux: f64,
+            #[serde(default)]
+            feed: String,
+        }
+        let req = bounded_json::parse_bounded_json::<BoaSandboxReq>(
+            &input,
+            bounded_json::DEFAULT_MAX_JSON_BYTES,
+            bounded_json::DEFAULT_MAX_JSON_DEPTH,
+        )
+        .unwrap_or_default();
+        let result = executor::run_boa_sandboxed_script(&req.script, req.lux, &req.feed);
+        println!("{}", serde_json::to_string(&result).unwrap_or_default());
+        return;
+    }
+
+    let state = init_backend_state();
     let state_clone = state.clone();
 
     tauri::Builder::default()

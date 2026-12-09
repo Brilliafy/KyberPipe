@@ -119,23 +119,20 @@ fn apply_seccomp_sandbox() -> Result<(), String> {
     seccompiler::apply_filter(&filter).map_err(|e| format!("seccompiler::apply_filter failed: {e}"))
 }
 
-/// Apply hard OS isolation + resource limits to a WORKER child process.
-/// Called at the top of `run_boa_worker_loop` and the one-shot
-/// `--boa-sandbox` mode — never in the main app process, because `RLIMIT_AS`
-/// and deny-all Landlock/seccomp would lock down the full application.
-pub fn apply_worker_rlimits() {
+/// Apply hard OS isolation + resource limits to an isolated worker child
+/// process. Never call in the main desktop process, because `RLIMIT_AS` and
+/// deny-all Landlock/seccomp would lock down the full application.
+pub fn apply_strict_compute_sandbox(max_as_bytes: u64, cpu_secs: u64) {
     #[cfg(unix)]
     unsafe {
-        // 1 GiB address-space cap: a memory-bomb script cannot exhaust RAM.
         let as_limit = libc::rlimit {
-            rlim_cur: 1 << 30,
-            rlim_max: 1 << 30,
+            rlim_cur: max_as_bytes,
+            rlim_max: max_as_bytes,
         };
         libc::setrlimit(libc::RLIMIT_AS, &as_limit);
-        // 15s CPU cap — a busy loop that evades Boa's iteration limit dies.
         let cpu_limit = libc::rlimit {
-            rlim_cur: 15,
-            rlim_max: 15,
+            rlim_cur: cpu_secs,
+            rlim_max: cpu_secs,
         };
         libc::setrlimit(libc::RLIMIT_CPU, &cpu_limit);
         // Never write core dumps or arbitrary files, and bound descriptors.
@@ -165,10 +162,15 @@ pub fn apply_worker_rlimits() {
         }
         apply_landlock_sandbox();
         if let Err(e) = apply_seccomp_sandbox() {
-            tracing::error!("[Boa Sandbox] Fatal: seccomp enforcement failed: {e}");
+            tracing::error!("[Sandbox] Fatal: seccomp enforcement failed: {e}");
             std::process::abort();
         }
     }
+}
+
+/// Apply standard 1 GiB / 15s isolation profile for Boa JS workers.
+pub fn apply_worker_rlimits() {
+    apply_strict_compute_sandbox(1 << 30, 15);
 }
 
 /// Persistent Boa worker process. Each worker owns a reader thread that

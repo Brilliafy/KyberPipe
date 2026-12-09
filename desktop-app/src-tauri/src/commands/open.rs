@@ -152,7 +152,7 @@ const MAX_DECOMPRESSED_PAYLOAD_BYTES: u64 = 64 * 1024;
 
 /// Decode base64(zlib) and verify the embedded pairing token + cert pin.
 /// Hardened with bounded decompression to prevent Zip Bombs (CWE-409).
-fn validate_pairing_payload(data: &str) -> bool {
+pub(crate) fn validate_pairing_payload_inner(data: &str) -> bool {
     let decoded = match base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data) {
         Ok(d) => d,
         Err(_) => return false,
@@ -189,6 +189,10 @@ fn validate_pairing_payload(data: &str) -> bool {
     let endpoint_id = json.endpoint_id.as_str();
     let endpoint_ok = endpoint_id.is_empty() || endpoint_id.eq_ignore_ascii_case(cert_hash);
     nonce_ok && cert_ok && endpoint_ok
+}
+
+fn validate_pairing_payload(data: &str) -> bool {
+    crate::executor::run_parser_validate_pairing(data)
 }
 
 #[cfg(test)]
