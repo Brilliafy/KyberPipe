@@ -32,6 +32,9 @@ pub(crate) use watermark::{
 };
 
 #[cfg(test)]
+pub(crate) static TEST_RATCHET_STORE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -132,6 +135,9 @@ mod tests {
     /// restore from store) → the fresh epoch-1 session must be restored.
     #[test]
     fn re_pair_epoch_bump_restores_fresh_session_after_restart() {
+        let _store_guard = TEST_RATCHET_STORE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = directories::ProjectDirs::from("io", "github", "KyberPipe")
             .map(|p| p.data_dir().to_path_buf())
             .unwrap_or_else(std::env::temp_dir);
@@ -243,6 +249,9 @@ mod keyring_watermark_tests {
     /// (headless CI).
     #[test]
     fn keyring_watermark_is_written_and_read() {
+        let _store_guard = TEST_RATCHET_STORE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         // Graceful skip when the keyring backend is absent or stuck.
         let probe = {
             let (tx, rx) = std::sync::mpsc::channel();

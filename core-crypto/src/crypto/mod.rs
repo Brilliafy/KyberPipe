@@ -2,6 +2,7 @@
 pub mod aead;
 pub mod crdt;
 pub mod kem;
+pub mod locked;
 pub mod misc;
 pub mod noise;
 pub mod padding;
@@ -16,6 +17,8 @@ pub use aead::*;
 pub use crdt::*;
 #[allow(unused_imports)]
 pub use kem::*;
+#[allow(unused_imports)]
+pub use locked::*;
 #[allow(unused_imports)]
 pub use misc::*;
 #[allow(unused_imports)]

@@ -149,6 +149,11 @@
             </intent-filter>
         </receiver>
 
+        <service
+            android:name=".service.QrDecoderService"
+            android:exported="false"
+            android:isolatedProcess="true" />
+
     </application>
 
 </manifest>

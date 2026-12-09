@@ -158,8 +158,14 @@ pub async fn request_privilege_token(action: String) -> Result<String, String> {
     // AUDIT #15: cap the number of concurrently-outstanding tokens per action
     // so a compromised renderer cannot mint an unbounded pool to spray across
     // retries after a single user approval.
+    let max_outstanding = match action.as_str() {
+        "trigger_panic_self_destruct"
+        | "reconstruct_key_from_shamir_shares"
+        | "bind_pkcs11_yubikey_hardware_token" => 1,
+        _ => TOKEN_MAX_OUTSTANDING_PER_ACTION,
+    };
     let outstanding = guard.iter().filter(|(a, _, _)| a == &action).count();
-    if outstanding >= TOKEN_MAX_OUTSTANDING_PER_ACTION {
+    if outstanding >= max_outstanding {
         return Err(format!(
             "Too many outstanding tokens for '{action}' ({outstanding}) — reuse or wait for expiry (audit #15)"
         ));
@@ -503,5 +509,20 @@ mod token_allowlist_tests {
         for action in ALLOWED_TOKEN_ACTIONS {
             assert!(!action.is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn critical_destructive_actions_cap_outstanding_tokens_at_one() {
+        AUTO_CONFIRM_GESTURE.store(true, std::sync::atomic::Ordering::Release);
+        let t1 = request_privilege_token("trigger_panic_self_destruct".to_string())
+            .await
+            .expect("first panic token must succeed");
+        let second = request_privilege_token("trigger_panic_self_destruct".to_string()).await;
+        assert!(
+            second.is_err(),
+            "second unconsumed panic token must be refused"
+        );
+        assert!(consume_privilege_token("trigger_panic_self_destruct", &t1));
+        AUTO_CONFIRM_GESTURE.store(false, std::sync::atomic::Ordering::Release);
     }
 }

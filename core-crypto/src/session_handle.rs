@@ -4,7 +4,7 @@ use std::sync::{LazyLock, Mutex};
 use zeroize::Zeroizing;
 
 pub(crate) struct SessionKey {
-    key: [u8; 32],
+    key: crate::crypto::LockedKey<32>,
 }
 
 impl Drop for SessionKey {
@@ -97,7 +97,9 @@ pub fn session_key_create(key_bytes: Vec<u8>) -> Result<u64, KyberError> {
     let mut arr = Zeroizing::new([0u8; 32]);
     arr.copy_from_slice(&key_bytes);
 
-    let mut key = std::sync::Arc::new(SessionKey { key: *arr });
+    let mut key = std::sync::Arc::new(SessionKey {
+        key: crate::crypto::LockedKey::new(*arr),
+    });
     let fp = key_fingerprint(&key.key);
 
     let mut reg = SESSION_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
@@ -247,7 +249,7 @@ pub fn session_key_hash(handle: u64) -> Result<String, KyberError> {
     use sha2::Sha256;
     type HmacSha256 = Hmac<Sha256>;
     let mut mac = HmacSha256::new_from_slice(b"kyberpipe-session-id").unwrap();
-    mac.update(&key.key);
+    mac.update(key.key.as_bytes());
     let result = mac.finalize().into_bytes();
     // Truncate to 8 bytes (16 hex chars) — enough for identification, not enough for attacks
     Ok(hex::encode(&result[..8]))

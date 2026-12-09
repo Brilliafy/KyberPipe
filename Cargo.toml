@@ -4,6 +4,7 @@ members = [
     "desktop-app/src-tauri",
     "kyberpipe-cli"
 ]
+exclude = ["fuzz"]
 resolver = "2"
 
 [profile.dev]

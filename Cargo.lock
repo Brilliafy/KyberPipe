@@ -1644,6 +1644,7 @@ dependencies = [
  "iroh",
  "jni 0.22.4",
  "keyring",
+ "libc",
  "mdns-sd",
  "proptest",
  "qrcode",

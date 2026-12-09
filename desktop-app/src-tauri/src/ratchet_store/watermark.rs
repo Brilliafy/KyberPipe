@@ -205,7 +205,7 @@ pub(crate) fn save_watermarks(wms: &std::collections::HashMap<String, Watermark>
         let keyring_ok = keyring::Entry::new("kyberpipe", KEYRING_RATCHET_WATERMARK)
             .and_then(|e| e.set_password(&json))
             .is_ok();
-        let _ = std::fs::write(watermark_path(), json);
+        let _ = crate::state::persist::atomic_write(&watermark_path(), json.as_bytes());
         if keyring_ok {
             tracing::debug!("[RatchetStore] watermark advanced in keyring + file");
         }
