@@ -24,6 +24,7 @@ use std::sync::{Arc, Mutex};
 use tracing::info;
 
 const MAX_CONCURRENT_CONNECTIONS: usize = 16;
+const MAX_PRE_HANDSHAKE_TASKS: usize = 24;
 const MAX_UNAUTHORIZED_CONNECTIONS: usize = 8;
 const MAX_UNAUTHORIZED_PER_PEER: usize = 1;
 const MAX_STREAMS_PER_CONNECTION: usize = 16;
@@ -31,10 +32,10 @@ const MAX_GLOBAL_STREAMS: usize = 256;
 const MAX_CANDIDATE_ADDRESSES: usize = 4;
 const PAIRING_MAX_BODY_BYTES: usize = 16 * 1024;
 const STREAM_HEADER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-const UNAUTH_STREAM_HEADER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+const UNAUTH_STREAM_HEADER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 const STREAM_BODY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-const UNAUTH_STREAM_BODY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
-const UNAUTHORIZED_STREAM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+const UNAUTH_STREAM_BODY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+const UNAUTHORIZED_STREAM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 const UNPAIRED_STREAM_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 const HANDSHAKE_ACCEPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -231,6 +232,7 @@ pub async fn run_server_dispatch(
     let file_cb = Arc::new(on_file);
 
     let connection_semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
+    let pre_handshake_semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_PRE_HANDSHAKE_TASKS));
     let unauthorized_semaphore =
         Arc::new(tokio::sync::Semaphore::new(MAX_UNAUTHORIZED_CONNECTIONS));
     let unauthorized_peer_tracker = Arc::new(UnauthorizedPeerTracker::new());
@@ -259,6 +261,14 @@ pub async fn run_server_dispatch(
 
         match incoming {
             Some(connecting) => {
+                let Ok(handshake_guard) = pre_handshake_semaphore.clone().try_acquire_owned()
+                else {
+                    info!(
+                        "[iroh Mesh] Dropping incoming handshake: pre-handshake task budget exhausted"
+                    );
+                    drop(connecting);
+                    continue;
+                };
                 let state = state.clone();
                 let active_node = active_node.clone();
                 let pairing_cb = pairing_cb.clone();
@@ -275,6 +285,7 @@ pub async fn run_server_dispatch(
                 let global_stream = global_stream_semaphore.clone();
                 tokio::spawn(async move {
                     let conn_res = tokio::time::timeout(HANDSHAKE_ACCEPT_TIMEOUT, connecting).await;
+                    drop(handshake_guard);
                     let connection = match conn_res {
                         Ok(Ok(c)) => c,
                         Ok(Err(e)) => {
@@ -291,12 +302,13 @@ pub async fn run_server_dispatch(
                     let is_paired = state.settings.lock().is_paired;
                     let is_authorized =
                         is_paired && state.is_authorized_peer_cert(&peer_endpoint_id);
+                    let is_pending_sas_peer = !is_paired
+                        && state.pairing_phase() == crate::state::PairingPhase::SasPending
+                        && peer_endpoint_id == state.get_pending_client_cert_hash();
 
-                    // Only already-paired & allowlisted peers may hold persistent
-                    // multi-stream slots without an idle timeout. Unpaired peers
-                    // get bounded stream/idle budgets until they complete SAS
-                    // confirmation (and upgrade to authorized), while paired-but-
-                    // unauthorized peers get at most 1 short-lived stream.
+                    // Only already-paired & allowlisted peers (or the active
+                    // SAS-pending pairing peer polling for confirmation) may
+                    // bypass the unauthenticated connection pool.
                     let (_conn_guard, _unauth_peer_guard, max_streams, first_stream_timeout) =
                         if is_authorized {
                             let Ok(p) = conn_sem.try_acquire_owned() else {
@@ -306,7 +318,14 @@ pub async fn run_server_dispatch(
                                 connection.close(0u32.into(), b"busy");
                                 return;
                             };
+                            core_crypto::quic_bridge::note_server_peer_active(&peer_endpoint_id);
                             (p, None, usize::MAX, None)
+                        } else if is_pending_sas_peer {
+                            let Ok(p) = conn_sem.try_acquire_owned() else {
+                                connection.close(0u32.into(), b"busy");
+                                return;
+                            };
+                            (p, None, 2usize, Some(UNPAIRED_STREAM_IDLE_TIMEOUT))
                         } else {
                             let Some(peer_guard) = unauth_tracker.try_acquire(&peer_endpoint_id)
                             else {
@@ -374,6 +393,9 @@ pub async fn run_server_dispatch(
                         };
                         handled_streams += 1;
 
+                        if now_authorized {
+                            core_crypto::quic_bridge::note_server_peer_active(&peer_endpoint_id);
+                        }
                         let stream_task = {
                             let state = state.clone();
                             let active_node = active_node.clone();
@@ -398,7 +420,7 @@ pub async fn run_server_dispatch(
                                     Ok(g) => g,
                                     Err(_) => return,
                                 };
-                                let header_timeout = if is_authorized {
+                                let header_timeout = if now_authorized {
                                     STREAM_HEADER_TIMEOUT
                                 } else {
                                     UNAUTH_STREAM_HEADER_TIMEOUT
@@ -414,6 +436,31 @@ pub async fn run_server_dispatch(
                                     Ok(Ok(h)) => h,
                                     _ => return,
                                 };
+                                // Allow the pending SAS-verified peer to poll
+                                // for two-phase confirmation without leaking
+                                // any desktop data while SasPending is active.
+                                let is_pending_poll = stream_type == STREAM_POLL
+                                    && !state.settings.lock().is_paired
+                                    && state.pairing_phase()
+                                        == crate::state::PairingPhase::SasPending
+                                    && peer_endpoint_id == state.get_pending_client_cert_hash();
+                                if is_pending_poll {
+                                    let _ = core_crypto::quic_app::QuicAppManager::send_frame(
+                                        &mut send,
+                                        &QuicFrame {
+                                            stream_type: STREAM_POLL,
+                                            body: br#"{"status":"pending_sas"}"#.to_vec(),
+                                        },
+                                    )
+                                    .await;
+                                    let _ = send.finish();
+                                    let _ = tokio::time::timeout(
+                                        std::time::Duration::from_millis(500),
+                                        send.stopped(),
+                                    )
+                                    .await;
+                                    return;
+                                }
                                 if let Err(reason) = authorize_stream(
                                     &state,
                                     &peer_endpoint_id,
@@ -439,7 +486,7 @@ pub async fn run_server_dispatch(
                                     )
                                     .await;
                                     let _ = send.finish();
-                                    if !is_authorized {
+                                    if !now_authorized {
                                         let _ = tokio::time::timeout(
                                             std::time::Duration::from_millis(500),
                                             send.stopped(),
@@ -462,7 +509,7 @@ pub async fn run_server_dispatch(
                                     let _ = send.finish();
                                     return;
                                 }
-                                let body_timeout = if is_authorized {
+                                let body_timeout = if now_authorized {
                                     STREAM_BODY_TIMEOUT
                                 } else {
                                     UNAUTH_STREAM_BODY_TIMEOUT
@@ -546,11 +593,26 @@ pub async fn run_server_dispatch(
                                                     .take(MAX_CANDIDATE_ADDRESSES)
                                                     .filter_map(|s| s.parse().ok())
                                                     .collect();
-                                                match active_node.register_peer_hints(
-                                                    &peer_endpoint_id,
-                                                    cand.relay_url.as_deref(),
-                                                    &socks,
-                                                ) {
+                                                let relay_dns_ok = if let Some(ref relay) =
+                                                    cand.relay_url
+                                                    && !relay.trim().is_empty()
+                                                    && !active_node.config().tor_shield_enabled
+                                                    && !active_node.config().disable_relays_for_test
+                                                {
+                                                    core_crypto::network::verify_relay_dns_public(
+                                                        relay,
+                                                    )
+                                                    .await
+                                                } else {
+                                                    Ok(())
+                                                };
+                                                match relay_dns_ok.and_then(|()| {
+                                                    active_node.register_peer_hints(
+                                                        &peer_endpoint_id,
+                                                        cand.relay_url.as_deref(),
+                                                        &socks,
+                                                    )
+                                                }) {
                                                     Ok(_) => br#"{"status":"ok"}"#.to_vec(),
                                                     Err(e) => serde_json::json!({
                                                         "status": "error",
@@ -706,7 +768,7 @@ pub async fn run_server_dispatch(
                                 )
                                 .await;
                                 let _ = send.finish();
-                                if !is_authorized {
+                                if !now_authorized {
                                     let _ = tokio::time::timeout(
                                         std::time::Duration::from_millis(500),
                                         send.stopped(),
@@ -743,6 +805,7 @@ pub async fn run_server_dispatch(
                         }
                     }
 
+                    core_crypto::quic_bridge::note_server_peer_closed(&peer_endpoint_id);
                     let still_authorized = state.settings.lock().is_paired
                         && state.is_authorized_peer_cert(&peer_endpoint_id);
                     if !still_authorized {

@@ -316,8 +316,12 @@ fun MainScreen(
                             activePathDescription = connection.activePathDescription,
                             onApplyMeshSettings = {
                                 coroutineScope.launch(Dispatchers.IO) {
-                                    org.kyberpipe.client.PairingManager.ensureMeshConfigured(context, forceReconfigure = true)
-                                    connection.evaluateConnection()
+                                    try {
+                                        org.kyberpipe.client.PairingManager.ensureMeshConfigured(context, forceReconfigure = true)
+                                        connection.evaluateConnection()
+                                    } catch (e: Exception) {
+                                        addLog("[Mesh] Settings apply failed: ${e.message}")
+                                    }
                                 }
                             },
                             localLogs = localLogs,

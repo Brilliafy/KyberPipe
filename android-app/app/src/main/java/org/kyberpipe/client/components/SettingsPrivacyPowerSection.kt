@@ -228,10 +228,29 @@ internal fun SettingsPrivacyPowerSection(
                     modifier = Modifier.fillMaxWidth()
                 )
                 Spacer(modifier = Modifier.height(10.dp))
+                val ctx = androidx.compose.ui.platform.LocalContext.current
                 Button(
                     onClick = {
-                        settings.customRelayUrl = customRelayUrl.trim()
-                        settings.personalRelayEndpointId = personalRelayId.trim()
+                        val trimmedRelay = customRelayUrl.trim()
+                        val trimmedPersonal = personalRelayId.trim()
+                        if (!org.kyberpipe.client.PairingManager.isValidRelayUrl(trimmedRelay)) {
+                            android.widget.Toast.makeText(
+                                ctx,
+                                "Invalid relay URL: must be public HTTPS without credentials or local targets",
+                                android.widget.Toast.LENGTH_LONG,
+                            ).show()
+                            return@Button
+                        }
+                        if (trimmedPersonal.isNotEmpty() && !trimmedPersonal.all { it.isLetterOrDigit() || it == '-' || it == '_' }) {
+                            android.widget.Toast.makeText(
+                                ctx,
+                                "Invalid Personal Home-Node EndpointId format",
+                                android.widget.Toast.LENGTH_LONG,
+                            ).show()
+                            return@Button
+                        }
+                        settings.customRelayUrl = trimmedRelay
+                        settings.personalRelayEndpointId = trimmedPersonal
                         onApplyMeshSettings()
                     },
                     modifier = Modifier.fillMaxWidth()

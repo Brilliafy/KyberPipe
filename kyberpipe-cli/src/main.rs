@@ -214,8 +214,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Commands::SendFile { paths } => {
             for p in paths {
-                // Strip file:// prefix if passed from file managers
-                let clean_path = p.strip_prefix("file://").unwrap_or(p);
+                let clean_path = decode_file_arg(p);
                 match query_daemon(serde_json::json!({"action": "send_file", "path": clean_path}))
                     .await
                 {
@@ -228,7 +227,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             let name = resp
                                 .get("file_name")
                                 .and_then(|v| v.as_str())
-                                .unwrap_or(clean_path);
+                                .unwrap_or(&clean_path);
                             let size = resp.get("file_size").and_then(|v| v.as_u64()).unwrap_or(0);
                             println!("✓ Initiated P2P transfer for '{name}' ({size} bytes)");
                         } else {
@@ -292,5 +291,59 @@ mod is_terminal {
         {
             true
         }
+    }
+}
+
+/// Normalize a path argument passed from desktop file managers (`%U` may supply
+/// `file:///path/with%20spaces` or `file://localhost/path`).
+fn decode_file_arg(raw: &str) -> String {
+    let rest = if let Some(after) = raw.strip_prefix("file://localhost") {
+        after
+    } else if let Some(after) = raw.strip_prefix("file://") {
+        after
+    } else {
+        return raw.to_string();
+    };
+    let bytes = rest.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            let b = ((hi << 4) | lo) as u8;
+            if b != 0 {
+                decoded.push(b);
+            }
+            i += 3;
+            continue;
+        }
+        if bytes[i] != 0 {
+            decoded.push(bytes[i]);
+        }
+        i += 1;
+    }
+    String::from_utf8(decoded).unwrap_or_else(|_| rest.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_file_arg;
+
+    #[test]
+    fn decode_file_arg_handles_file_uris_and_plain_paths() {
+        assert_eq!(decode_file_arg("/tmp/a.txt"), "/tmp/a.txt");
+        assert_eq!(
+            decode_file_arg("file:///home/user/My%20File%20%231.pdf"),
+            "/home/user/My File #1.pdf"
+        );
+        assert_eq!(
+            decode_file_arg("file://localhost/tmp/test%00evil.txt"),
+            "/tmp/testevil.txt"
+        );
     }
 }

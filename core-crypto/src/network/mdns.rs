@@ -129,11 +129,18 @@ impl MdnsDiscoveryHandle {
     }
 
     /// Perform a bounded one-shot browse for `_kyberpipe._udp.local.` services
-    /// whose rotating TXT token matches `expected_token_key` (if provided).
+    /// whose rotating TXT token matches `expected_token_key` (mandatory).
     pub async fn browse_once(
         expected_token_key: Option<&[u8]>,
         timeout: Duration,
     ) -> Result<Vec<DiscoveredMdnsPeer>, KyberError> {
+        let token_key = expected_token_key
+            .filter(|k| !k.is_empty())
+            .ok_or_else(|| {
+                KyberError::NetworkError(
+                    "mDNS discovery requires a non-empty pairing token key".into(),
+                )
+            })?;
         let daemon = ServiceDaemon::new()
             .map_err(|e| KyberError::NetworkError(format!("mDNS browse start failed: {e}")))?;
         let receiver = daemon
@@ -157,9 +164,7 @@ impl MdnsDiscoveryHandle {
                     if version != MDNS_PROTO_VERSION {
                         continue;
                     }
-                    if let Some(key) = expected_token_key
-                        && !verify_rotating_token(key, token, now_bucket)
-                    {
+                    if !verify_rotating_token(token_key, token, now_bucket) {
                         continue;
                     }
                     let port = info.get_port();
@@ -170,10 +175,10 @@ impl MdnsDiscoveryHandle {
                     let mut guard = seen.lock().unwrap_or_else(|e| e.into_inner());
                     for scoped in info.get_addresses() {
                         let ip = scoped.to_ip_addr();
-                        if ip.is_loopback() || ip.is_unspecified() {
+                        let sock = SocketAddr::new(ip, port);
+                        if !crate::network::iroh_mesh::is_allowed_direct_candidate(&sock, false) {
                             continue;
                         }
-                        let sock = SocketAddr::new(ip, port);
                         if guard.insert(sock) {
                             peer_addrs.push(sock);
                         }
@@ -232,5 +237,19 @@ mod tests {
         assert!(!verify_rotating_token(key_a, &tok_old, bucket));
         assert!(!verify_rotating_token(key_b, &tok_curr, bucket));
         assert!(!verify_rotating_token(key_a, "not-valid-hex", bucket));
+    }
+
+    #[tokio::test]
+    async fn browse_once_requires_non_empty_token_key() {
+        assert!(
+            MdnsDiscoveryHandle::browse_once(None, Duration::from_millis(50))
+                .await
+                .is_err()
+        );
+        assert!(
+            MdnsDiscoveryHandle::browse_once(Some(b""), Duration::from_millis(50))
+                .await
+                .is_err()
+        );
     }
 }

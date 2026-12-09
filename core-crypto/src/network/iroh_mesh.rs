@@ -189,6 +189,44 @@ pub fn validate_relay_url(raw: &str) -> Result<String, KyberError> {
     Ok(trimmed.to_string())
 }
 
+/// Verify that a validated HTTPS relay URL does not resolve via DNS to a
+/// private, loopback, link-local, or otherwise disallowed IP address.
+/// Only invoke when Tor Metadata Shield is OFF (when Tor Shield is ON, DNS
+/// must remain inside Arti to avoid ISP DNS metadata leaks).
+pub async fn verify_relay_dns_public(raw: &str) -> Result<(), KyberError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|e| KyberError::NetworkError(format!("Invalid relay URL: {e}")))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| KyberError::NetworkError("Relay URL missing host".into()))?
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    let addrs = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|e| KyberError::NetworkError(format!("Relay DNS lookup failed: {e}")))?;
+    let mut saw_addr = false;
+    for addr in addrs {
+        saw_addr = true;
+        if tor_proxy::is_disallowed_ip(addr.ip()) {
+            return Err(KyberError::NetworkError(format!(
+                "Refusing relay URL resolving to disallowed IP {}",
+                addr.ip()
+            )));
+        }
+    }
+    if !saw_addr {
+        return Err(KyberError::NetworkError(
+            "Relay hostname resolved to no addresses".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn is_allowed_direct_candidate(
     sock: &SocketAddr,
     allow_loopback_for_test: bool,
@@ -215,12 +253,19 @@ pub(crate) fn is_allowed_direct_candidate(
             if v6.is_loopback() {
                 return allow_loopback_for_test;
             }
-            // Reject link-local fe80::/10, NAT64 64:ff9b::/96, 6to4 2002::/16, unspecified, multicast
+            // Reject link-local fe80::/10, NAT64 64:ff9b::/96, 6to4 2002::/16,
+            // Teredo 2001:0000::/32, Documentation 2001:0db8::/32,
+            // Benchmarking 2001:0002::/48, Discard 0100::/64, unspecified, multicast
             if v6.is_unspecified()
                 || v6.is_multicast()
                 || (v6.segments()[0] & 0xffc0) == 0xfe80
                 || (v6.segments()[0] == 0x0064 && v6.segments()[1] == 0xff9b)
                 || v6.segments()[0] == 0x2002
+                || (v6.segments()[0] == 0x2001
+                    && (v6.segments()[1] == 0x0000
+                        || v6.segments()[1] == 0x0DB8
+                        || v6.segments()[1] == 0x0002))
+                || (v6.segments()[0] == 0x0100 && v6.segments()[1] == 0)
             {
                 return false;
             }
@@ -275,6 +320,9 @@ impl IrohMeshNode {
             .filter(|s| !s.is_empty())
         {
             let validated = validate_relay_url(custom)?;
+            if !config.tor_shield_enabled {
+                verify_relay_dns_public(&validated).await?;
+            }
             let url = RelayUrl::from_str(&validated).map_err(|e| {
                 KyberError::NetworkError(format!("Invalid custom iroh relay URL '{custom}': {e}"))
             })?;
@@ -569,7 +617,7 @@ pub async fn recv_mesh_body(recv: &mut RecvStream, body_len: usize) -> Result<Ve
 pub fn is_allowed_relay_inner_stream(stream_type: u8) -> bool {
     matches!(
         stream_type,
-        STREAM_CLIPBOARD | STREAM_MEDIA | STREAM_POLL | STREAM_REKEY_ACK | STREAM_SMS | STREAM_FILE
+        STREAM_CLIPBOARD | STREAM_MEDIA | STREAM_POLL | STREAM_SMS | STREAM_FILE
     )
 }
 
@@ -914,5 +962,22 @@ mod tests {
         assert!(!is_allowed_relay_inner_stream(STREAM_UNPAIR));
         assert!(!is_allowed_relay_inner_stream(STREAM_CANDIDATES));
         assert!(!is_allowed_relay_inner_stream(STREAM_RELAY_FORWARD));
+        assert!(!is_allowed_relay_inner_stream(STREAM_REKEY_ACK));
+    }
+
+    #[tokio::test]
+    async fn verify_relay_dns_public_rejects_local_and_private_targets() {
+        assert!(verify_relay_dns_public("").await.is_ok());
+        assert!(
+            verify_relay_dns_public("https://127.0.0.1:443")
+                .await
+                .is_err()
+        );
+        assert!(
+            verify_relay_dns_public("https://192.168.1.1:443")
+                .await
+                .is_err()
+        );
+        assert!(verify_relay_dns_public("https://[::1]:443").await.is_err());
     }
 }

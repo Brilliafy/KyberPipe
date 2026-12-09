@@ -64,6 +64,7 @@ class PairingState(
 
     /// Deep-link pairing confirmation (audit finding #22).
     var linkPairingPending by mutableStateOf(initialPairingConfig != null)
+    var pendingDeepLinkData by mutableStateOf(initialPairingConfig)
     var linkPairingWarning by mutableStateOf(initialPairingConfigWarning)
 
     /// First-connect SAS modal.
@@ -81,6 +82,7 @@ class PairingState(
     /** Load the initial deep-link config and require user confirmation. */
     fun onDeepLinkConfig(cfg: String?, warning: String?) {
         if (!cfg.isNullOrEmpty()) {
+            pendingDeepLinkData = cfg
             linkPairingPending = true
             linkPairingWarning = warning
             Toast.makeText(context, "Pairing link received", Toast.LENGTH_SHORT).show()
@@ -89,11 +91,19 @@ class PairingState(
 
     /** User confirmed the deep link — load the payload into the pairing flow. */
     fun confirmDeepLink(cfg: String?) {
-        if (!cfg.isNullOrEmpty()) {
-            pairingConfigInput = cfg
+        val effective = cfg?.takeIf { it.isNotEmpty() } ?: pendingDeepLinkData
+        if (!effective.isNullOrEmpty()) {
+            pairingConfigInput = effective
             setCurrentTab(org.kyberpipe.client.components.TabItem.SETTINGS)
             addLog("[Pairing] Pairing config loaded from confirmed deep link")
         }
+        pendingDeepLinkData = null
+        linkPairingPending = false
+    }
+
+    /** Dismiss a pending deep-link pairing prompt without loading it. */
+    fun dismissDeepLink() {
+        pendingDeepLinkData = null
         linkPairingPending = false
     }
 
@@ -115,6 +125,10 @@ class PairingState(
      * the old inline copy missed `ratchetBumpPairingEpoch`, a real divergence.
      */
     fun performKemHandshake(json: JSONObject) {
+        if (settings.isPaired) {
+            addLog("[Pairing] Rejected: already paired — delete existing connection first")
+            return
+        }
         val hostPkHex = json.optString("pqc_pub", json.optString("host_identity_pk_hex", ""))
         val hostX25519PkHex = json.optString("x25519_pub", json.optString("host_x25519_pk_hex", ""))
         if (hostPkHex.isEmpty() || hostX25519PkHex.isEmpty()) {
@@ -188,12 +202,47 @@ class PairingState(
         if (status == "pairing_pending_sas") {
             addLog("[Pairing] Host received ciphertext — waiting for user to verify SAS")
             hostAccepted = true
+        } else {
+            // Clean up staged KEM/ratchet state if the host rejected the handshake.
+            rejectPendingPairing()
         }
         if (hostAccepted) {
             tempPcName = result.deviceName.ifEmpty { "Desktop Node" }
             showFirstConnectModal = true
             addLog("[Pairing] Verified peer EndpointId (${tempEndpointId.take(16)}...). SAS Code: ${result.sasCode}")
         }
+    }
+
+    /** Clean up unverified KEM/ratchet state when SAS verification is rejected or aborted. */
+    fun rejectPendingPairing() {
+        showFirstConnectModal = false
+        val kemId = pendingKemHandleId
+        if (kemId != null) {
+            try {
+                uniffi.core_crypto.destroyKemHandle(kemId)
+            } catch (_: Exception) {}
+            pendingKemHandleId = null
+        }
+        if (tempHostPk.isNotEmpty()) {
+            try {
+                uniffi.core_crypto.ratchetRemoveSession(tempHostPk)
+            } catch (_: Exception) {}
+        }
+        if (tempEndpointId.isNotEmpty()) {
+            try {
+                uniffi.core_crypto.quicClosePeer(tempEndpointId)
+            } catch (_: Exception) {}
+        }
+        settings.pendingEndpointId = ""
+        settings.pendingRelayUrl = ""
+        settings.pendingDirectHint = ""
+        settings.pendingPairingNonce = ""
+        sasCodeDisplay = ""
+        kemCiphertext = ""
+        tempEndpointId = ""
+        tempRelayUrl = ""
+        tempDirectHint = ""
+        tempHostPk = ""
     }
 
     /**
@@ -320,7 +369,10 @@ class PairingState(
                         addLog("[Pairing] No KEM handle — session key handle not derived")
                     }
 
-                    // Pin the iroh EndpointId & relay URL ONLY after SAS confirmation.
+                    // Pin the iroh EndpointId, ratchet identity & relay URL ONLY after SAS confirmation.
+                    if (tempHostPk.isNotEmpty()) {
+                        settings.peerRatchetIdentity = tempHostPk
+                    }
                     settings.pairedEndpointId = realEndpointId
                     settings.pairedRelayUrl = tempRelayUrl.ifEmpty { settings.pendingRelayUrl }
                     settings.pairedDirectHint = tempDirectHint.ifEmpty { settings.pendingDirectHint }

@@ -1,7 +1,5 @@
 package org.kyberpipe.client
 
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -114,11 +112,7 @@ class MainActivity : FragmentActivity() {
                             androidx.compose.material3.TextButton(onClick = {
                                 val text = sharedTextPrompt
                                 pendingSharedText.value = null
-                                val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                clipboard.setPrimaryClip(ClipData.newPlainText("KyberPipe Shared Text", text))
-                                KyberPipePollEngine.recordActivity()
-                                KyberPipePollEngine.triggerImmediateSync()
-                                Toast.makeText(this@MainActivity, "Synced text to paired desktop", Toast.LENGTH_SHORT).show()
+                                sendSharedTextDirectly(text)
                             }) {
                                 androidx.compose.material3.Text("Send")
                             }
@@ -217,6 +211,50 @@ class MainActivity : FragmentActivity() {
                     pendingSharedUris.value = safeUris
                 } else if (!uris.isNullOrEmpty()) {
                     Toast.makeText(this, "Rejected unsafe file URI scheme", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
+    private fun sendSharedTextDirectly(text: String) {
+        if (!settingsManager.isPaired) {
+            Toast.makeText(this, "KyberPipe: Device not paired with PC", Toast.LENGTH_LONG).show()
+            return
+        }
+        val targetEndpointId = settingsManager.pairedEndpointId
+        val peerId = settingsManager.peerRatchetIdentity
+        if (targetEndpointId.isEmpty() || peerId.isEmpty()) {
+            Toast.makeText(this, "KyberPipe: Missing paired peer identity", Toast.LENGTH_LONG).show()
+            return
+        }
+        mainScope.launch(Dispatchers.IO) {
+            try {
+                KyberPipePollEngine.withPeerRoundTrip {
+                    val tlv = uniffi.core_crypto.ratchetEncryptMessageBinary(
+                        peerId,
+                        text.toByteArray(Charsets.UTF_8),
+                    )
+                    val jsonBody = org.json.JSONObject().put(
+                        "encrypted_ratchet",
+                        org.json.JSONObject().put(
+                            "tlv_b64",
+                            android.util.Base64.encodeToString(tlv, android.util.Base64.NO_WRAP),
+                        ),
+                    ).toString()
+                    PairingManager.sendOrRelayToPeer(
+                        context = this@MainActivity,
+                        targetEndpointId = targetEndpointId,
+                        streamType = 0x02.toUByte(),
+                        bodyJson = jsonBody,
+                    )
+                }
+                KyberPipePollEngine.recordActivity()
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(this@MainActivity, "Synced text directly to paired desktop", Toast.LENGTH_SHORT).show()
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(this@MainActivity, "Failed to sync shared text: ${e.message}", Toast.LENGTH_LONG).show()
                 }
             }
         }
