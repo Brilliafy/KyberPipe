@@ -320,6 +320,9 @@ pub struct DoubleRatchetState {
     /// Selected AEAD cipher (`AES-256-GCM` on hardware-AES CPUs, `ChaCha20-Poly1305` fallback).
     #[zeroize(skip)]
     pub aead_alg: crate::crypto::AeadAlgorithm,
+    /// Static per-pairing key dedicated to authenticating and E2E-encrypting
+    /// relayed streams independently of the advancing Double Ratchet chains.
+    pub relay_e2e_key: [u8; 32],
     /// Cache of the last-generated RekeyAck binary TLV, keyed by the carrier
     /// sequence it acknowledges (audit KYP-2026-02 #11). The poll layer uses a
     /// NON-CONSUMING peek so a lost poll response can retry the ack — but each
@@ -449,6 +452,10 @@ impl DoubleRatchetState {
         root_hk
             .expand(b"kyberpipe-root-key", &mut root_key)
             .map_err(|e| KyberError::CryptoError(e.to_string()))?;
+        let mut relay_e2e_key = [0u8; 32];
+        root_hk
+            .expand(b"kyberpipe-relay-e2e-key-v1", &mut relay_e2e_key)
+            .map_err(|e| KyberError::CryptoError(e.to_string()))?;
         // Phase 3: Derive chain keys from root key (not from the same KDF context as root)
         let (sending_ck, receiving_ck) = if is_initiator {
             derive_chain_keys_from_root(
@@ -495,6 +502,7 @@ impl DoubleRatchetState {
             is_initiator,
             resync_forward_total: 0,
             aead_alg: crate::crypto::preferred_aead_algorithm(),
+            relay_e2e_key,
             peeked_ack_cache: None,
         })
     }

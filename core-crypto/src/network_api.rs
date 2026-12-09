@@ -195,6 +195,30 @@ pub fn mesh_send_relay_forward(
     })
 }
 
+/// Seal the relayed request E2E with the target peer's `relay_e2e_key`, forward
+/// it blindly through `relay_peer_id`, and fail closed unless the response
+/// decrypts and authenticates for the exact `(sender, target, stream, request_id)`.
+#[uniffi::export]
+pub fn mesh_send_e2e_relay_forward(
+    relay_peer_id: String,
+    target_peer_identity: String,
+    target_endpoint_id: String,
+    inner_stream_type: u8,
+    plaintext_payload: Vec<u8>,
+) -> Result<Vec<u8>, KyberError> {
+    ensure_panic_hook_installed();
+    crate::block_on_io(async move {
+        quic_bridge::quic_send_e2e_relay_forward_impl(
+            &relay_peer_id,
+            &target_peer_identity,
+            &target_endpoint_id,
+            inner_stream_type,
+            &plaintext_payload,
+        )
+        .await
+    })
+}
+
 #[uniffi::export]
 pub fn mesh_connection_info(endpoint_id: String) -> Result<ConnectionInfo, KyberError> {
     ensure_panic_hook_installed();
@@ -261,7 +285,9 @@ pub fn tor_shield_start(
     };
     crate::block_on_io(async move {
         let url = network::ensure_tor_shield_started(custom).await?;
-        Ok(network::active_tor_proxy_url().unwrap_or(url).to_string())
+        Ok(network::active_tor_proxy_url()
+            .unwrap_or_else(|| network::sanitize_proxy_url(&url))
+            .to_string())
     })
 }
 

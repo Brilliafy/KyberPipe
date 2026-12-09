@@ -133,8 +133,9 @@ fn native_https_fetch(
             .map_err(|e| format!("TLS handshake failed: {e}"))?;
     }
 
+    let host_header = format_host_header(host, port);
     let request = format!(
-        "GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nAccept-Encoding: identity\r\nConnection: close\r\nUser-Agent: KyberPipe/0.1\r\n\r\n"
+        "GET {path} HTTP/1.1\r\nHost: {host_header}\r\nAccept-Encoding: identity\r\nConnection: close\r\nUser-Agent: KyberPipe/0.1\r\n\r\n"
     );
     conn.writer()
         .write_all(request.as_bytes())
@@ -354,6 +355,15 @@ pub fn push_sensor_reading(
     state.get_sensor_history()
 }
 
+/// Format an HTTP `Host` header value, bracketing bare IPv6 literals per RFC 9110.
+fn format_host_header(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -395,5 +405,16 @@ mod tests {
         // Huge chunk size (usize::MAX) must return an Err cleanly rather than wrap or panic.
         let overflow = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\nabc\r\n0\r\n\r\n";
         assert!(extract_http_body(overflow).is_err());
+    }
+
+    #[test]
+    fn test_format_host_header_brackets_ipv6() {
+        assert_eq!(format_host_header("example.com", 443), "example.com:443");
+        assert_eq!(format_host_header("1.1.1.1", 8443), "1.1.1.1:8443");
+        assert_eq!(format_host_header("2001:db8::1", 443), "[2001:db8::1]:443");
+        assert_eq!(
+            format_host_header("[2001:db8::1]", 443),
+            "[2001:db8::1]:443"
+        );
     }
 }

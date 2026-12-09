@@ -858,6 +858,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_core_crypto_checksum_func_mesh_pause_for_doze(
     ): Int
+    external fun uniffi_core_crypto_checksum_func_mesh_send_e2e_relay_forward(
+    ): Int
     external fun uniffi_core_crypto_checksum_func_mesh_send_relay_forward(
     ): Int
     external fun uniffi_core_crypto_checksum_func_noise_destroy(
@@ -1058,6 +1060,8 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_core_crypto_fn_func_mesh_pause_for_doze(uniffi_out_err: Pointer, 
     ): Unit
+    external fun uniffi_core_crypto_fn_func_mesh_send_e2e_relay_forward(`relayPeerId`: RustBuffer.ByValue,`targetPeerIdentity`: RustBuffer.ByValue,`targetEndpointId`: RustBuffer.ByValue,`innerStreamType`: Byte,`plaintextPayload`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_core_crypto_fn_func_mesh_send_relay_forward(`relayPeerId`: RustBuffer.ByValue,`targetEndpointId`: RustBuffer.ByValue,`innerStreamType`: Byte,`encryptedPayload`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_core_crypto_fn_func_noise_destroy(`handle`: Long,uniffi_out_err: Pointer, 
@@ -1422,6 +1426,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_core_crypto_checksum_func_mesh_pause_for_doze() and 0xFFFF) != 8120) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_core_crypto_checksum_func_mesh_send_e2e_relay_forward() and 0xFFFF) != 33122) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_core_crypto_checksum_func_mesh_send_relay_forward() and 0xFFFF) != 35745) {
@@ -4010,6 +4017,27 @@ public object FfiConverterSequenceTypeDiscoveredLanPeer: FfiConverterRustBuffer<
         _status)
 }
     
+    
+
+        /**
+         * Seal the relayed request E2E with the target peer's `relay_e2e_key`, forward
+         * it blindly through `relay_peer_id`, and fail closed unless the response
+         * decrypts and authenticates for the exact `(sender, target, stream, request_id)`.
+         */
+    @Throws(KyberException::class) fun `meshSendE2eRelayForward`(`relayPeerId`: kotlin.String, `targetPeerIdentity`: kotlin.String, `targetEndpointId`: kotlin.String, `innerStreamType`: kotlin.UByte, `plaintextPayload`: kotlin.ByteArray): kotlin.ByteArray {
+            return FfiConverterByteArray.lift(
+    uniffiRustCallWithError(KyberException) { _status ->
+    UniffiLib.uniffi_core_crypto_fn_func_mesh_send_e2e_relay_forward(
+    
+        
+        FfiConverterString.lower(`relayPeerId`),
+        FfiConverterString.lower(`targetPeerIdentity`),
+        FfiConverterString.lower(`targetEndpointId`),
+        FfiConverterUByte.lower(`innerStreamType`),
+        FfiConverterByteArray.lower(`plaintextPayload`),_status)
+}
+    )
+    }
     
 
     @Throws(KyberException::class) fun `meshSendRelayForward`(`relayPeerId`: kotlin.String, `targetEndpointId`: kotlin.String, `innerStreamType`: kotlin.UByte, `encryptedPayload`: kotlin.ByteArray): kotlin.ByteArray {

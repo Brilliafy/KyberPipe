@@ -320,11 +320,16 @@ object PairingManager {
                         }
                     }
                 }
-                val respBytes = uniffi.core_crypto.meshSendRelayForward(
+                val peer = settings.peerRatchetIdentity
+                if (peer.isEmpty()) {
+                    throw IllegalStateException("Cannot relay without an active paired ratchet session")
+                }
+                val respBytes = uniffi.core_crypto.meshSendE2eRelayForward(
                     relayPeerId = homeRelay,
+                    targetPeerIdentity = peer,
                     targetEndpointId = targetEndpointId,
                     innerStreamType = streamType,
-                    encryptedPayload = effectiveBody.toByteArray(Charsets.UTF_8),
+                    plaintextPayload = effectiveBody.toByteArray(Charsets.UTF_8),
                 )
                 return String(respBytes, Charsets.UTF_8)
             }

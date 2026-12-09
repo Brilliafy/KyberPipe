@@ -24,14 +24,20 @@ use crate::error::KyberError;
 use crate::network::tor_proxy;
 use iroh::address_lookup::AddrFilter;
 use iroh::address_lookup::memory::MemoryLookup;
-use iroh::endpoint::{Connection, QuicTransportConfig, RecvStream, SendStream, presets};
+use iroh::dns::{BoxIter, DNS_TIMEOUT, DnsError, DnsResolver, Resolver, TxtRecordData};
+use iroh::endpoint::{
+    Connection, NetReportConfig, PortmapperConfig, QuicTransportConfig, RecvStream, SendStream,
+    presets,
+};
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey, TransportAddr,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use std::net::SocketAddr;
+use std::future::Future;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -299,6 +305,137 @@ pub struct IrohMeshNode {
     config: MeshConfig,
 }
 
+/// Fail-closed DNS resolver used when Tor Metadata Shield is active.
+/// Blocks any clearnet DNS queries; Arti HTTP CONNECT resolves peer/relay hosts over Tor.
+#[derive(Debug, Clone, Default)]
+struct FailClosedTorDnsResolver;
+
+impl Resolver for FailClosedTorDnsResolver {
+    fn lookup_ipv4(
+        &self,
+        host: String,
+    ) -> Pin<Box<dyn Future<Output = Result<BoxIter<Ipv4Addr>, DnsError>> + Send>> {
+        Box::pin(async move {
+            warn!("[iroh] Blocked clearnet IPv4 DNS lookup for '{host}' under Tor Shield");
+            Ok(Box::new(std::iter::empty()) as BoxIter<Ipv4Addr>)
+        })
+    }
+
+    fn lookup_ipv6(
+        &self,
+        host: String,
+    ) -> Pin<Box<dyn Future<Output = Result<BoxIter<Ipv6Addr>, DnsError>> + Send>> {
+        Box::pin(async move {
+            warn!("[iroh] Blocked clearnet IPv6 DNS lookup for '{host}' under Tor Shield");
+            Ok(Box::new(std::iter::empty()) as BoxIter<Ipv6Addr>)
+        })
+    }
+
+    fn lookup_txt(
+        &self,
+        host: String,
+    ) -> Pin<Box<dyn Future<Output = Result<BoxIter<TxtRecordData>, DnsError>> + Send>> {
+        Box::pin(async move {
+            warn!("[iroh] Blocked clearnet TXT DNS lookup for '{host}' under Tor Shield");
+            Ok(Box::new(std::iter::empty()) as BoxIter<TxtRecordData>)
+        })
+    }
+
+    fn clear_cache(&self) {}
+
+    fn reset(&self) -> Box<dyn Resolver> {
+        Box::new(Self)
+    }
+}
+
+/// DNS resolver wrapper that filters out loopback, private, link-local, CGNAT,
+/// and transition addresses at dial time to prevent DNS rebinding TOCTOU.
+#[derive(Debug, Clone)]
+struct PublicOnlyDnsResolver {
+    inner: Arc<DnsResolver>,
+}
+
+impl PublicOnlyDnsResolver {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new(DnsResolver::new()),
+        }
+    }
+
+    fn filter_v4_iter(addrs: impl Iterator<Item = IpAddr>) -> Vec<Ipv4Addr> {
+        addrs
+            .filter_map(|ip| match ip {
+                IpAddr::V4(v4) if !tor_proxy::is_disallowed_ip(IpAddr::V4(v4)) => Some(v4),
+                IpAddr::V4(v4) => {
+                    warn!("[iroh] Filtered disallowed IPv4 DNS answer: {v4}");
+                    None
+                }
+                IpAddr::V6(_) => None,
+            })
+            .collect()
+    }
+
+    fn filter_v6_iter(addrs: impl Iterator<Item = IpAddr>) -> Vec<Ipv6Addr> {
+        addrs
+            .filter_map(|ip| match ip {
+                IpAddr::V6(v6) if !tor_proxy::is_disallowed_ip(IpAddr::V6(v6)) => Some(v6),
+                IpAddr::V6(v6) => {
+                    warn!("[iroh] Filtered disallowed IPv6 DNS answer: {v6}");
+                    None
+                }
+                IpAddr::V4(_) => None,
+            })
+            .collect()
+    }
+}
+
+impl Resolver for PublicOnlyDnsResolver {
+    fn lookup_ipv4(
+        &self,
+        host: String,
+    ) -> Pin<Box<dyn Future<Output = Result<BoxIter<Ipv4Addr>, DnsError>> + Send>> {
+        let inner = self.inner.clone();
+        Box::pin(async move {
+            let addrs = inner.lookup_ipv4(host, DNS_TIMEOUT).await?;
+            let public_v4 = Self::filter_v4_iter(addrs);
+            Ok(Box::new(public_v4.into_iter()) as BoxIter<Ipv4Addr>)
+        })
+    }
+
+    fn lookup_ipv6(
+        &self,
+        host: String,
+    ) -> Pin<Box<dyn Future<Output = Result<BoxIter<Ipv6Addr>, DnsError>> + Send>> {
+        let inner = self.inner.clone();
+        Box::pin(async move {
+            let addrs = inner.lookup_ipv6(host, DNS_TIMEOUT).await?;
+            let public_v6 = Self::filter_v6_iter(addrs);
+            Ok(Box::new(public_v6.into_iter()) as BoxIter<Ipv6Addr>)
+        })
+    }
+
+    fn lookup_txt(
+        &self,
+        host: String,
+    ) -> Pin<Box<dyn Future<Output = Result<BoxIter<TxtRecordData>, DnsError>> + Send>> {
+        let inner = self.inner.clone();
+        Box::pin(async move {
+            let txt = inner.lookup_txt(host, DNS_TIMEOUT).await?;
+            let collected: Vec<TxtRecordData> = txt.collect();
+            Ok(Box::new(collected.into_iter()) as BoxIter<TxtRecordData>)
+        })
+    }
+
+    fn clear_cache(&self) {
+        self.inner.clear_cache();
+    }
+
+    fn reset(&self) -> Box<dyn Resolver> {
+        self.inner.reset();
+        Box::new(self.clone())
+    }
+}
+
 impl IrohMeshNode {
     /// Bind a new `iroh::Endpoint` using `rustls::crypto::aws_lc_rs::default_provider()`.
     pub async fn bind(
@@ -359,12 +496,27 @@ impl IrohMeshNode {
         if config.tor_shield_enabled {
             let proxy_url = tor_proxy::ensure_tor_shield_started(config.arti_dirs.clone()).await?;
             builder = builder
+                .clear_ip_transports()
+                .portmapper_config(PortmapperConfig::Disabled)
+                .net_report_config(NetReportConfig::minimal())
+                .dns_resolver(DnsResolver::custom(FailClosedTorDnsResolver))
                 .proxy_url(proxy_url)
                 .addr_filter(AddrFilter::relay_only());
-            info!("[iroh] Tor Metadata Shield enabled (Arti SOCKS/HTTP CONNECT + relay-only)");
+            info!(
+                "[iroh] Tor Metadata Shield enabled (Arti HTTP CONNECT + relay-only + zero IP sockets + fail-closed DNS)"
+            );
         } else if !config.direct_p2p_enabled {
-            builder = builder.addr_filter(AddrFilter::relay_only());
-            info!("[iroh] Direct P2P Acceleration disabled (relay-only mode)");
+            builder = builder
+                .clear_ip_transports()
+                .portmapper_config(PortmapperConfig::Disabled)
+                .net_report_config(NetReportConfig::minimal())
+                .dns_resolver(DnsResolver::custom(PublicOnlyDnsResolver::new()))
+                .addr_filter(AddrFilter::relay_only());
+            info!(
+                "[iroh] Direct P2P Acceleration disabled (relay-only + zero IP sockets + public-only DNS)"
+            );
+        } else {
+            builder = builder.dns_resolver(DnsResolver::custom(PublicOnlyDnsResolver::new()));
         }
 
         let endpoint = builder
@@ -916,16 +1068,103 @@ mod tests {
         Arc::try_unwrap(node_phone).ok().unwrap().close().await;
     }
 
-    #[test]
-    fn relay_only_and_tor_shield_strip_direct_ips() {
-        // Verify direct IP stripping semantics cleanly on MeshConfig.
-        let mut cfg = MeshConfig {
-            tor_shield_enabled: true,
+    #[tokio::test]
+    async fn relay_only_and_tor_shield_strip_direct_ips() {
+        // Fail-closed: with IP transports cleared and relays disabled, bind must fail
+        // rather than silently opening host UDP/IP sockets.
+        let no_relay_cfg = MeshConfig {
+            direct_p2p_enabled: false,
+            disable_relays_for_test: true,
             ..Default::default()
         };
-        assert!(cfg.tor_shield_enabled);
-        cfg.direct_p2p_enabled = false;
-        assert!(!cfg.direct_p2p_enabled);
+        assert!(
+            IrohMeshNode::bind(no_relay_cfg, None).await.is_err(),
+            "relay-only mode must refuse to bind when no relay transport exists"
+        );
+
+        // With a relay transport configured and IP transports cleared (exact same
+        // builder hardening used by relay-only & Tor Shield modes), zero local
+        // UDP/IP sockets are bound.
+        let dummy_relay = RelayUrl::from_str("https://127.0.0.1:1").unwrap();
+        let ep = Endpoint::builder(presets::Minimal)
+            .crypto_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+            .clear_ip_transports()
+            .portmapper_config(PortmapperConfig::Disabled)
+            .net_report_config(NetReportConfig::minimal())
+            .relay_mode(RelayMode::Custom(RelayMap::from(dummy_relay)))
+            .addr_filter(AddrFilter::relay_only())
+            .bind()
+            .await
+            .expect("relay-only endpoint with relay transport must bind with zero IP transports");
+        assert!(
+            ep.bound_sockets().is_empty(),
+            "relay-only endpoint must not bind local UDP/IP sockets"
+        );
+        assert!(
+            ep.addr().ip_addrs().next().is_none(),
+            "relay-only endpoint must not advertise direct IP candidates"
+        );
+        ep.close().await;
+    }
+
+    #[tokio::test]
+    async fn fail_closed_tor_dns_resolver_blocks_all_lookups() {
+        let resolver = FailClosedTorDnsResolver;
+        assert_eq!(
+            resolver
+                .lookup_ipv4("relay.example.org".into())
+                .await
+                .unwrap()
+                .count(),
+            0
+        );
+        assert_eq!(
+            resolver
+                .lookup_ipv6("relay.example.org".into())
+                .await
+                .unwrap()
+                .count(),
+            0
+        );
+        assert_eq!(
+            resolver
+                .lookup_txt("_iroh.example.org".into())
+                .await
+                .unwrap()
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn public_only_dns_resolver_filters_rebinding_addresses() {
+        let v4_filtered = PublicOnlyDnsResolver::filter_v4_iter(
+            [
+                IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+                IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)),
+                IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
+                IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)),
+                IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(v4_filtered, vec![Ipv4Addr::new(93, 184, 216, 34)]);
+
+        let v6_filtered = PublicOnlyDnsResolver::filter_v6_iter(
+            [
+                IpAddr::V6(Ipv6Addr::LOCALHOST),
+                IpAddr::V6("fe80::1".parse().unwrap()),
+                IpAddr::V6("fc00::1".parse().unwrap()),
+                IpAddr::V6("::ffff:127.0.0.1".parse().unwrap()),
+                IpAddr::V6("64:ff9b::10.0.0.1".parse().unwrap()),
+                IpAddr::V6("2606:4700:4700::1111".parse().unwrap()),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(
+            v6_filtered,
+            vec!["2606:4700:4700::1111".parse::<Ipv6Addr>().unwrap()]
+        );
     }
 
     #[test]

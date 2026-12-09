@@ -370,7 +370,9 @@ pub fn open_local_file(path: String, token: String) -> Result<(), String> {
         return Err("Access denied: path must be under Downloads, Documents, Desktop, or kyberpipe directory".into());
     }
 
-    std::process::Command::new("xdg-open")
+    let bin = crate::commands::open::resolve_system_bin("xdg-open")
+        .ok_or_else(|| "xdg-open not found in standard system paths".to_string())?;
+    std::process::Command::new(bin)
         .arg(&canonical)
         .spawn()
         .map_err(|e| format!("Failed to open file: {e}"))?;

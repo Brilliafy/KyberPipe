@@ -713,39 +713,73 @@ pub async fn run_server_dispatch(
                                             br#"{"status":"error","reason":"Relay origin peer is not paired"}"#.to_vec()
                                         }
                                         Ok(env) => {
+                                            let sender_eid = env.sender_endpoint_id.trim();
+                                            let target_eid = env.target_endpoint_id.trim();
+                                            let origin_peer_id =
+                                                state.resolve_peer_for_cert_hash(sender_eid);
                                             match hex::decode(&env.e2e_payload_hex) {
-                                                Ok(inner_body)
-                                                    if inner_body.len()
+                                                Ok(sealed_req)
+                                                    if sealed_req.len()
                                                         <= core_crypto::network::MAX_MESH_FRAME_BYTES =>
                                                 {
-                                                    let origin_peer_id = state
-                                                        .resolve_peer_for_cert_hash(
-                                                            env.sender_endpoint_id.trim(),
-                                                        );
-                                                    match env.inner_stream_type {
-                                                        STREAM_CLIPBOARD => {
-                                                            clipboard_cb(inner_body, origin_peer_id)
-                                                                .await
-                                                        }
-                                                        STREAM_MEDIA => {
-                                                            media_cb(inner_body, origin_peer_id)
-                                                                .await
-                                                        }
-                                                        STREAM_POLL => {
-                                                            if !origin_peer_id.is_empty() {
-                                                                ack_peer_id = Some(origin_peer_id.clone());
+                                                    match core_crypto::ratchet_ffi::ratchet_open_relayed_request_impl(
+                                                        &origin_peer_id,
+                                                        sender_eid,
+                                                        target_eid,
+                                                        env.inner_stream_type,
+                                                        &sealed_req,
+                                                    ) {
+                                                        Ok(opened) => {
+                                                            let inner_body = opened.plaintext;
+                                                            let request_id = opened.request_id;
+                                                            let plain_resp = match env.inner_stream_type {
+                                                                STREAM_CLIPBOARD => {
+                                                                    clipboard_cb(inner_body, origin_peer_id.clone())
+                                                                        .await
+                                                                }
+                                                                STREAM_MEDIA => {
+                                                                    media_cb(inner_body, origin_peer_id.clone())
+                                                                        .await
+                                                                }
+                                                                STREAM_POLL => {
+                                                                    if !origin_peer_id.is_empty() {
+                                                                        ack_peer_id = Some(origin_peer_id.clone());
+                                                                    }
+                                                                    relayed_poll_cb(inner_body, origin_peer_id.clone())
+                                                                        .await
+                                                                }
+                                                                STREAM_SMS => {
+                                                                    sms_cb(inner_body, origin_peer_id.clone()).await
+                                                                }
+                                                                STREAM_FILE => {
+                                                                    file_cb(inner_body, origin_peer_id.clone())
+                                                                        .await
+                                                                }
+                                                                _ => br#"{"status":"error","reason":"Unsupported relayed stream"}"#.to_vec(),
+                                                            };
+                                                            match core_crypto::ratchet_ffi::ratchet_seal_relayed_response_impl(
+                                                                &origin_peer_id,
+                                                                sender_eid,
+                                                                target_eid,
+                                                                env.inner_stream_type,
+                                                                &request_id,
+                                                                &plain_resp,
+                                                            ) {
+                                                                Ok(sealed_resp) => sealed_resp,
+                                                                Err(e) => {
+                                                                    state.add_log(format!(
+                                                                        "[QUIC] Failed to E2E-seal relayed response for {origin_peer_id}: {e}"
+                                                                    ));
+                                                                    br#"{"status":"error","reason":"Relay response E2E seal failed"}"#.to_vec()
+                                                                }
                                                             }
-                                                            relayed_poll_cb(inner_body, origin_peer_id)
-                                                                .await
                                                         }
-                                                        STREAM_SMS => {
-                                                            sms_cb(inner_body, origin_peer_id).await
+                                                        Err(e) => {
+                                                            state.add_log(format!(
+                                                                "[QUIC] Rejected unauthenticated/replayed relayed request from {origin_peer_id}: {e}"
+                                                            ));
+                                                            br#"{"status":"error","reason":"Relay E2E authentication failed"}"#.to_vec()
                                                         }
-                                                        STREAM_FILE => {
-                                                            file_cb(inner_body, origin_peer_id)
-                                                                .await
-                                                        }
-                                                        _ => br#"{"status":"error","reason":"Unsupported relayed stream"}"#.to_vec(),
                                                     }
                                                 }
                                                 _ => br#"{"status":"error","reason":"Invalid relayed payload"}"#.to_vec(),
