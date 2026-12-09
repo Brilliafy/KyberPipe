@@ -21,6 +21,7 @@ ignore = [
 [bans]
 multiple-versions = "allow"
 wildcards = "deny"
+allow-wildcard-paths = true
 deny = [
     { name = "wasmtime", reason = "Removed dead Wasmtime engine; unused attack surface" },
     { name = "wat", reason = "Removed unused Wasmtime dev dependency" },

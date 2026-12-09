@@ -41,6 +41,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
+          toolchain: stable
           components: clippy, rustfmt
 
       - name: Setup Rust Cache
@@ -218,7 +219,7 @@ jobs:
 
       # 4. Upload APK & Flatpak to the compiled Tagged Release
       - name: Upload APK and Flatpak release assets
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@79ade1b0108a09296cab4edce196ffe93c37fbdc # v3
         with:
           files: |
             android-app/app/build/outputs/apk/release/*.apk
