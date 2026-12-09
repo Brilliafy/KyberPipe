@@ -130,6 +130,23 @@ class PollTransportTest {
         )
     }
 
+    /** While the desktop user is still entering the SAS code, `pending_sas` keeps two-phase polling alive. */
+    @Test
+    fun pendingSasResponseKeepsTwoPhasePollingAlive() = runBlocking {
+        val flow = MutableSharedFlow<KyberPipePollEngine.PollUpdate>(replay = 1)
+        val settings = FakeSettings().apply { pendingPairingConfirmation = true; isPaired = false }
+        val transport = PollTransport(settings = settings, updates = flow, requestSync = {})
+
+        val resp = JSONObject().put("status", "pending_sas")
+        transport.processResponse("peer", resp) { _, _, _ -> null }
+        val update = flow.first()
+
+        assertFalse(update.pairingConfirmed)
+        assertFalse(update.unpairSignal)
+        assertTrue("pendingPairingConfirmation must remain true while desktop awaits SAS", settings.pendingPairingConfirmation)
+        assertEquals("PAIRING_PENDING_SAS", update.status)
+    }
+
     /** The two-phase pairing commit (audit #6): a rejection must NOT commit. */
     @Test
     fun pairingRejectedWhenDesktopRefuses() = runBlocking {

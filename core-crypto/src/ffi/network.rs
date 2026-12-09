@@ -108,6 +108,12 @@ pub fn mesh_connect_impl(
     crate::block_on_io(async move {
         let fut = async {
             let node = quic_bridge::ensure_client_mesh_node().await?;
+            if let Some(ref relay) = relay_clean
+                && !node.config().tor_shield_enabled
+                && !node.config().disable_relays_for_test
+            {
+                crate::network::verify_relay_dns_public(relay).await?;
+            }
             let _ = node.register_peer_hints(&eid, relay_clean.as_deref(), &parsed_addrs)?;
             let conn = node.connect_peer(&eid).await?;
             quic_bridge::store_connection(conn, eid, relay_clean, parsed_addrs);
@@ -216,6 +222,14 @@ pub fn mdns_discover_once_impl(
     expected_token_key: Option<Vec<u8>>,
     timeout_ms: u64,
 ) -> Result<Vec<DiscoveredLanPeer>, KyberError> {
+    if let Some(node) = quic_bridge::client_mesh_node()
+        && (node.config().tor_shield_enabled || !node.config().direct_p2p_enabled)
+    {
+        return Err(KyberError::NetworkError(
+            "mDNS LAN discovery is disabled while Direct P2P is off or Tor Shield is enabled"
+                .into(),
+        ));
+    }
     let clamped = timeout_ms.clamp(250, 10_000);
     crate::block_on_io(async move {
         let peers = MdnsDiscoveryHandle::browse_once(

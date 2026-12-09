@@ -89,13 +89,21 @@ pub fn default_arti_dirs() -> (PathBuf, PathBuf) {
     let base = if let Some(home) = std::env::var_os("HOME") {
         PathBuf::from(home).join(".local/share/kyberpipe/arti")
     } else {
-        std::env::temp_dir().join(format!("kyberpipe_arti_{}", std::process::id()))
+        let mut dir_bytes = [0u8; 8];
+        let _ = SystemRandom::new().fill(&mut dir_bytes);
+        std::env::temp_dir().join(format!("kyberpipe_arti_{}", hex::encode(dir_bytes)))
     };
-    let _ = std::fs::create_dir_all(&base);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700));
+        use std::os::unix::fs::DirBuilderExt;
+        let _ = std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&base);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = std::fs::create_dir_all(&base);
     }
     (base.join("state"), base.join("cache"))
 }

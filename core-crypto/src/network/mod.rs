@@ -11,7 +11,7 @@ pub use iroh_mesh::{
     STREAM_FILE, STREAM_MEDIA, STREAM_PAIRING, STREAM_POLL, STREAM_REKEY_ACK, STREAM_RELAY_DELIVER,
     STREAM_RELAY_FORWARD, STREAM_SMS, STREAM_UNPAIR, forward_attributed_envelope,
     forward_blind_envelope, is_allowed_relay_inner_stream, recv_mesh_body, recv_mesh_header,
-    send_mesh_frame, validate_relay_url,
+    send_mesh_frame, validate_relay_url, verify_relay_dns_public,
 };
 pub use mdns::{
     DiscoveredMdnsPeer, MDNS_SERVICE_TYPE, MdnsDiscoveryHandle, compute_rotating_token,

@@ -122,6 +122,35 @@ object PairingManager {
         }
     }
 
+    private fun isDisallowedInetAddress(addr: InetAddress): Boolean {
+        if (addr.isLoopbackAddress || addr.isAnyLocalAddress
+            || addr.isLinkLocalAddress || addr.isMulticastAddress
+            || addr.isSiteLocalAddress
+        ) {
+            return true
+        }
+        if (addr is Inet4Address) {
+            val b = addr.address
+            val b0 = b[0].toInt() and 0xFF
+            val b1 = b[1].toInt() and 0xFF
+            // 0.0.0.0/8, CGNAT 100.64.0.0/10, 240.0.0.0/4 reserved
+            if (b0 == 0 || (b0 == 100 && (b1 and 0xC0) == 64) || (b0 and 0xF0) == 240) {
+                return true
+            }
+        } else if (addr is Inet6Address) {
+            val b = addr.address
+            val seg0 = ((b[0].toInt() and 0xFF) shl 8) or (b[1].toInt() and 0xFF)
+            val seg1 = ((b[2].toInt() and 0xFF) shl 8) or (b[3].toInt() and 0xFF)
+            val isUniqueLocal = (b[0].toInt() and 0xFE) == 0xFC
+            val isNat64 = seg0 == 0x0064 && seg1 == 0xFF9B
+            val is6to4 = seg0 == 0x2002
+            val isTeredoOrDoc = seg0 == 0x2001 && (seg1 == 0x0000 || seg1 == 0x0DB8 || seg1 == 0x0002)
+            val isDiscard = seg0 == 0x0100 && seg1 == 0x0000
+            if (isUniqueLocal || isNat64 || is6to4 || isTeredoOrDoc || isDiscard) return true
+        }
+        return false
+    }
+
     private fun isDisallowedIpLiteral(host: String): Boolean {
         val stripped = host.removePrefix("[").removeSuffix("]")
         // Avoid DNS lookups by only validating literal IPv4 / IPv6 addresses.
@@ -129,34 +158,22 @@ object PairingManager {
         val looksV6 = stripped.contains(':')
         if (!looksNumericV4 && !looksV6) return false
         return try {
-            val addr = InetAddress.getByName(stripped)
-            if (addr.isLoopbackAddress || addr.isAnyLocalAddress
-                || addr.isLinkLocalAddress || addr.isMulticastAddress
-                || addr.isSiteLocalAddress
-            ) {
-                return true
-            }
-            if (addr is Inet4Address) {
-                val b = addr.address
-                val b0 = b[0].toInt() and 0xFF
-                val b1 = b[1].toInt() and 0xFF
-                // 0.0.0.0/8, CGNAT 100.64.0.0/10, 240.0.0.0/4 reserved
-                if (b0 == 0 || (b0 == 100 && (b1 and 0xC0) == 64) || (b0 and 0xF0) == 240) {
-                    return true
-                }
-            } else if (addr is Inet6Address) {
-                val b = addr.address
-                val seg0 = ((b[0].toInt() and 0xFF) shl 8) or (b[1].toInt() and 0xFF)
-                val seg1 = ((b[2].toInt() and 0xFF) shl 8) or (b[3].toInt() and 0xFF)
-                val isUniqueLocal = (b[0].toInt() and 0xFE) == 0xFC
-                val isNat64 = seg0 == 0x0064 && seg1 == 0xFF9B
-                val is6to4 = seg0 == 0x2002
-                val isTeredoOrDoc = seg0 == 0x2001 && (seg1 == 0x0000 || seg1 == 0x0DB8 || seg1 == 0x0002)
-                if (isUniqueLocal || isNat64 || is6to4 || isTeredoOrDoc) return true
-            }
-            false
+            isDisallowedInetAddress(InetAddress.getByName(stripped))
         } catch (_: Exception) {
             true
+        }
+    }
+
+    /// Resolve a validated relay URL via DNS and verify none of its addresses
+    /// point to loopback, private, link-local, or reserved networks. Only call
+    /// when Tor Metadata Shield is OFF (otherwise DNS must stay inside Arti).
+    internal fun isRelayDnsPublic(rawUrl: String): Boolean {
+        return try {
+            val host = URI(rawUrl.trim()).host?.removePrefix("[")?.removeSuffix("]") ?: return false
+            val addrs = InetAddress.getAllByName(host)
+            addrs.isNotEmpty() && addrs.none { isDisallowedInetAddress(it) }
+        } catch (_: Exception) {
+            false
         }
     }
 
@@ -240,6 +257,10 @@ object PairingManager {
             // Respect a user-pinned custom relay URL over a QR/link-supplied relay URL.
             val userPinnedRelay = settings.customRelayUrl.trim().takeIf { it.isNotEmpty() && isValidRelayUrl(it) }
             val effectiveRelay = userPinnedRelay ?: requestedRelay
+            if (effectiveRelay != null && !settings.torShieldEnabled && !isRelayDnsPublic(effectiveRelay)) {
+                Log.w(TAG, "Refused relay URL resolving to private/disallowed IP or failing DNS")
+                return false
+            }
             val effectiveHints = if (settings.directP2pEnabled && !settings.torShieldEnabled) {
                 val validInput = directAddrs.filter { isSafeDirectHint(it) }
                 if (validInput.isNotEmpty()) {
@@ -330,6 +351,10 @@ object PairingManager {
     ): PairingResult? {
         if (keyPairHandle == null) {
             Log.e(TAG, "Pairing aborted: no hybrid keypair handle — a generated keypair is required for the KEM handshake")
+            return null
+        }
+        if (context != null && SettingsManager(context).isPaired) {
+            Log.w(TAG, "Pairing aborted: already paired — unpair existing connection first")
             return null
         }
         val hostPkHex = json.optString("pqc_pub", json.optString("host_identity_pk_hex", ""))
@@ -433,11 +458,11 @@ object PairingManager {
         // key bytes stay in Rust zeroizing memory; only the handle is returned.
         val sessionKeyHandle = uniffi.core_crypto.deriveSessionKeyHandle(kemResponse.handle)
 
-        // Store peer identity for clipboard/notification/mesh handlers
+        // Store pending peer metadata for SAS confirmation — do NOT overwrite
+        // `peerRatchetIdentity` until SAS is verified by the user.
         if (context != null) {
             try {
                 val settingsManager = SettingsManager(context)
-                settingsManager.peerRatchetIdentity = hostPkHex
                 if (endpointId.isNotEmpty()) {
                     settingsManager.pendingEndpointId = endpointId
                 }

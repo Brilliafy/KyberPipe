@@ -41,6 +41,37 @@ static QUIC_CONNECTIONS: LazyLock<Mutex<HashMap<String, ManagedConnection>>> =
 
 static ACTIVE_PEER: LazyLock<Mutex<Option<String>>> = LazyLock::new(|| Mutex::new(None));
 
+static ACTIVE_SERVER_PEERS: LazyLock<Mutex<HashMap<String, std::time::Instant>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Record an active authenticated inbound server connection/activity for `peer_key`.
+pub fn note_server_peer_active(peer_key: &str) {
+    if peer_key.trim().is_empty() {
+        return;
+    }
+    let mut guard = ACTIVE_SERVER_PEERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.insert(peer_key.to_string(), std::time::Instant::now());
+}
+
+/// Remove an inbound server peer from the active connection registry on close/unpair.
+pub fn note_server_peer_closed(peer_key: &str) {
+    if peer_key.trim().is_empty() {
+        return;
+    }
+    if let Ok(mut guard) = ACTIVE_SERVER_PEERS.lock() {
+        guard.remove(peer_key);
+    }
+}
+
+/// Clear all tracked active server peers.
+pub fn clear_server_peers() {
+    if let Ok(mut guard) = ACTIVE_SERVER_PEERS.lock() {
+        guard.clear();
+    }
+}
+
 #[derive(PartialEq, Clone, Copy)]
 enum ReconnectState {
     Idle,
@@ -209,13 +240,24 @@ pub async fn ensure_client_mesh_node() -> Result<Arc<IrohMeshNode>, KyberError> 
 }
 
 pub fn is_quic_connected() -> bool {
-    let map = connections().lock().unwrap_or_else(|e| e.into_inner());
-    map.values().any(|c| {
-        c.conn
-            .as_ref()
-            .is_some_and(|conn| conn.close_reason().is_none())
-            && c.last_activity.elapsed() < std::time::Duration::from_secs(45)
-    })
+    let client_connected = {
+        let map = connections().lock().unwrap_or_else(|e| e.into_inner());
+        map.values().any(|c| {
+            c.conn
+                .as_ref()
+                .is_some_and(|conn| conn.close_reason().is_none())
+                && c.last_activity.elapsed() < std::time::Duration::from_secs(45)
+        })
+    };
+    if client_connected {
+        return true;
+    }
+    let server_guard = ACTIVE_SERVER_PEERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    server_guard
+        .values()
+        .any(|at| at.elapsed() < std::time::Duration::from_secs(45))
 }
 
 pub fn peer_keys() -> Vec<String> {
@@ -300,6 +342,7 @@ pub fn close_connection() {
         mc.last_activity = std::time::Instant::now() - std::time::Duration::from_secs(60);
     }
     *ACTIVE_PEER.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    clear_server_peers();
 }
 
 pub fn close_peer(peer_key: &str) {
@@ -317,6 +360,7 @@ pub fn close_peer(peer_key: &str) {
     }
     drop_reconnect_state(peer_key);
     drop_in_flight_state(peer_key);
+    note_server_peer_closed(peer_key);
 }
 
 pub fn touch_connection() {
@@ -463,16 +507,21 @@ fn run_reconnect_blocking(peer_key: &str) -> Result<Connection, KyberError> {
     };
 
     crate::block_on_io(async move {
-        let node = ensure_client_mesh_node().await?;
-        let _ = node.register_peer_hints(
-            &config.endpoint_id,
-            config.relay_url.as_deref(),
-            &config.candidates,
-        )?;
-        tokio::time::timeout(
-            RECONNECT_CANDIDATE_TIMEOUT,
-            node.connect_peer(&config.endpoint_id),
-        )
+        tokio::time::timeout(RECONNECT_CANDIDATE_TIMEOUT, async move {
+            let node = ensure_client_mesh_node().await?;
+            if let Some(ref relay) = config.relay_url
+                && !node.config().tor_shield_enabled
+                && !node.config().disable_relays_for_test
+            {
+                crate::network::verify_relay_dns_public(relay).await?;
+            }
+            let _ = node.register_peer_hints(
+                &config.endpoint_id,
+                config.relay_url.as_deref(),
+                &config.candidates,
+            )?;
+            node.connect_peer(&config.endpoint_id).await
+        })
         .await
         .map_err(|_| KyberError::NetworkError("iroh reconnect timed out".into()))?
     })
@@ -584,5 +633,19 @@ mod tests {
         assert!(!note_peer_candidate_address("unknown-peer", b));
         let mut map = connections().lock().unwrap_or_else(|e| e.into_inner());
         map.clear();
+    }
+
+    #[test]
+    fn test_server_peer_active_tracking() {
+        clear_server_peers();
+        note_server_peer_active("server-test-peer");
+        assert!(is_quic_connected());
+        note_server_peer_closed("server-test-peer");
+        // Clear any leftover client connections to assert clean state.
+        connections()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        assert!(!is_quic_connected());
     }
 }

@@ -143,6 +143,27 @@ class PollTransport(
         json: JSONObject,
         decryptClip: (JSONObject, JSONObject, String) -> String?,
     ) {
+        // Two-phase pairing commit (audit finding #6): while the desktop user is
+        // still typing the SAS code, the host replies `status: "pending_sas"`.
+        // Keep `pendingPairingConfirmation = true` and do not treat this as a
+        // rejection or unpair signal.
+        if (settings.pendingPairingConfirmation && json.optString("status", "") == "pending_sas") {
+            emit(
+                KyberPipePollEngine.PollUpdate(
+                    connected = false,
+                    status = "PAIRING_PENDING_SAS",
+                    method = "iroh Mesh",
+                    color = "yellow",
+                    isPaired = false,
+                    remoteClipboard = null,
+                    pendingMediaAction = null,
+                    pairingConfirmed = false,
+                    unpairSignal = false,
+                )
+            )
+            return
+        }
+
         // Two-phase pairing commit (audit finding #6): commit isPaired only when
         // the desktop reports it.
         var pairingConfirmed = false
