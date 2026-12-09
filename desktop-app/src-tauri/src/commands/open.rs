@@ -10,6 +10,19 @@
 
 use std::io::Read;
 
+/// Resolve a system binary from fixed standard OS directories only (never
+/// via `PATH`), preventing local `PATH`-shadowing execution hijacks.
+pub(crate) fn resolve_system_bin(name: &str) -> Option<std::path::PathBuf> {
+    [
+        format!("/usr/bin/{name}"),
+        format!("/bin/{name}"),
+        format!("/usr/local/bin/{name}"),
+    ]
+    .into_iter()
+    .map(std::path::PathBuf::from)
+    .find(|p| p.is_file())
+}
+
 /// AUDIT F17: token-gated external URL opener with a scheme allowlist.
 ///
 /// Allowed schemes:
@@ -60,16 +73,7 @@ pub fn open_external_url(url: String, token: String) -> Result<(), String> {
         return Ok(());
     }
     static XDG_OPEN: std::sync::LazyLock<Option<std::path::PathBuf>> =
-        std::sync::LazyLock::new(|| {
-            [
-                "/usr/bin/xdg-open",
-                "/bin/xdg-open",
-                "/usr/local/bin/xdg-open",
-            ]
-            .iter()
-            .map(std::path::PathBuf::from)
-            .find(|p| p.exists())
-        });
+        std::sync::LazyLock::new(|| resolve_system_bin("xdg-open"));
     let bin = XDG_OPEN
         .as_deref()
         .ok_or_else(|| "xdg-open not found in standard system paths".to_string())?;

@@ -124,6 +124,8 @@ pub struct RatchetSnapshot {
     pub pending_proposal_attached_at_unix: Option<u64>,
     #[serde(default)]
     pub aead_alg: crate::crypto::AeadAlgorithm,
+    #[serde(default)]
+    pub relay_e2e_key: [u8; 32],
 }
 
 impl DoubleRatchetState {
@@ -212,6 +214,7 @@ impl DoubleRatchetState {
             resync_forward_total: self.resync_forward_total,
             pending_proposal_attached_at_unix: self.incoming_proposal.attached_at_unix,
             aead_alg: self.aead_alg,
+            relay_e2e_key: self.relay_e2e_key,
         }
     }
 
@@ -389,6 +392,7 @@ impl DoubleRatchetState {
             is_initiator: snap.is_initiator,
             resync_forward_total: snap.resync_forward_total,
             aead_alg: snap.aead_alg,
+            relay_e2e_key: snap.relay_e2e_key,
             // Transient (not persisted): the idempotent-peek cache starts empty.
             peeked_ack_cache: None,
         })

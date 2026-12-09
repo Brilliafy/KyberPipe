@@ -11,7 +11,9 @@ use subtle::ConstantTimeEq;
 // AUDIT #20 (structural decomposition): the wire codec and the rate policy now
 // live in their own modules (`pairing_wire`, `pairing_policy`) so the frame
 // decoder and the rate limiter change independently of the KEM/phase logic.
-pub(crate) use crate::handlers::pairing_policy::check_pairing_rate_limit;
+pub(crate) use crate::handlers::pairing_policy::{
+    check_post_nonce_global_rate_limit, check_pre_auth_peer_rate_limit,
+};
 pub(crate) use crate::handlers::pairing_wire::decode_binary_pairing_frame;
 
 /// Constant-time comparison for strings / hex tokens to mitigate timing side-channels.
@@ -89,12 +91,11 @@ pub(crate) async fn handle_pairing(
             "[Pairing] Rejected: client did not present an identity certificate — mTLS pairing is mandatory (audit finding #1)"
                 .to_string(),
         );
-        s.fail_pairing();
         return r#"{"status":"error","reason":"Client certificate required for pairing"}"#
             .to_string()
             .into_bytes();
     }
-    if !check_pairing_rate_limit(peer_ip, Some(&peer_cert_hash)) {
+    if !check_pre_auth_peer_rate_limit(peer_ip, Some(&peer_cert_hash)) {
         s.add_log("[Pairing] Rate limited — too many pairing requests".to_string());
         return r#"{"status":"error","reason":"Rate limited"}"#.to_string().into_bytes();
     }
@@ -144,78 +145,27 @@ pub(crate) async fn handle_pairing(
             .into_bytes();
     }
     // QR nonce binding (audit finding #20): validate a pairing nonce was
-    // issued BEFORE transitioning phase or spawning the 180s timeout task so
-    // unauthenticated requests cannot spawn background tasks when no QR is open.
+    // issued, parse the frame, and constant-time verify the QR nonce BEFORE
+    // mutating pairing phase, pending cert/IP, global budget, or spawning the
+    // 180s timeout task so pre-auth floods can never DoS the pairing slot.
     let expected_nonce = s.get_pending_pairing_nonce();
     if expected_nonce.is_empty() {
         s.add_log(
             "[Pairing] Rejected: no pairing nonce has been issued — generate a pairing QR first"
                 .to_string(),
         );
-        s.fail_pairing();
         return r#"{"status":"error","reason":"No pairing nonce issued"}"#
             .to_string()
             .into_bytes();
     }
 
-    // Audit finding #24: every pairing state change flows through the phase
-    // transitions on PairingService — begin_pairing_attempt resets the
-    // per-attempt fields (and preserves the mandatory QR nonce).
-    s.begin_pairing_attempt();
-
-    // Audit KYP-2026-02 #12: ONE bounded SAS-window timeout task per attempt,
-    // spawned for EVERY attempt (not only once a SAS code is computed) so a
-    // KEM-valid but client-pk-less request can never leave a dangling
-    // PendingKem with no timeout. The task captures this attempt's generation
-    // and fires only when the generation still matches AND the phase is still
-    // SasPending — a later begin_pairing_attempt (generation bump) or
-    // confirm/fail/timeout transition invalidates it, preserving the original
-    // 180s SAS-window semantics exactly.
-    let timeout_state = s.clone();
-    let attempt_generation = s.get_pairing_generation();
-    tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_secs(180)).await;
-        if timeout_state.get_pairing_generation() == attempt_generation
-            && timeout_state.pairing_phase() == PairingPhase::SasPending
-        {
-            timeout_state.timeout_pairing();
-            super::IS_SESSION_KEY_AUTHENTICATED.store(false, Ordering::Release);
-            timeout_state.set_connection_status("DISCONNECTED".to_string());
-            timeout_state.set_connection_color("red".to_string());
-            timeout_state
-                .add_log("[Pairing] SAS timeout — pending session cleared after 180s".to_string());
-            super::emit_app_event("pairing::timeout", serde_json::json!({ "pending": false }));
-        }
-    });
-
-    // Record the peer identity at pairing time so post-pairing streams can be
-    // authorized to this peer only. The identity is the TLS-OBSERVED client
-    // certificate hash captured from the QUIC connection at handshake time —
-    // unforgeable by the client (audit finding #11). It must NEVER be replaced
-    // by a hash the client claims in the request body.
-    s.set_pending_client_cert_hash(peer_cert_hash.clone());
-    if let Some(ip) = peer_ip {
-        s.set_paired_peer_ip(ip.to_string());
-    }
-
-    // AUDIT #12 (binary pairing frame): the nonce check previously parsed the
-    // body as JSON BEFORE the binary-frame branch, so a binary body could never
-    // satisfy it (any binary body yields an empty supplied nonce and is
-    // rejected) — the binary transport was unreachable dead code, and a naive
-    // reorder of the checks would have let the binary path skip the nonce
-    // entirely. The nonce is now extracted PER-FORMAT inside the dispatch and
-    // both formats validate identically against the same QR-bound nonce.
-    //
-    // Pure binary QUIC frame transport vs JSON fallback. Returns
-    // (ciphertext, client_pk, client_x25519_pk, cert_hash, supplied_nonce).
+    // Parse binary QUIC frame transport vs JSON fallback BEFORE state transitions.
     let parsed = if body.len() > 3 && body[0] == 0x4B && body[1] == 0x50 && body[2] == 0x00 {
-        // Direct zero-copy binary frame transport (No JSON parsing)
         if let Some((ct, pk, x25519_pk, cert_hash, nonce_hex, sas_hex)) =
             decode_binary_pairing_frame(&body[3..])
         {
             (ct, pk, x25519_pk, cert_hash, nonce_hex, sas_hex)
         } else {
-            s.fail_pairing();
             return r#"{"status":"error","reason":"Invalid binary frame payload"}"#
                 .to_string()
                 .into_bytes();
@@ -225,7 +175,6 @@ pub(crate) async fn handle_pairing(
         let req = match serde_json::from_str::<PairingRequest>(&body_str) {
             Ok(r) => r,
             Err(_) => {
-                s.fail_pairing();
                 return r#"{"status":"error","reason":"Invalid JSON"}"#.to_string().into_bytes();
             }
         };
@@ -259,15 +208,10 @@ pub(crate) async fn handle_pairing(
     };
     let (ciphertext, client_pk, client_x25519_pk, cert_hash, supplied_nonce, supplied_sas_hex) =
         parsed;
-    // Per-format nonce validation (audit finding #12): BOTH the JSON and the
-    // binary path land here with their format's nonce, and both must satisfy
-    // the identical QR-bound check. A missing or mismatched nonce is rejected
-    // exactly like the JSON path always was — no nonce bypass for binary.
     if supplied_nonce.is_empty() || !ct_eq_str(&supplied_nonce, &expected_nonce) {
         s.add_log(
             "[Pairing] Rejected: pairing QR nonce mismatch — possible blind race".to_string(),
         );
-        s.fail_pairing();
         return r#"{"status":"error","reason":"Pairing nonce mismatch"}"#
             .to_string()
             .into_bytes();
@@ -277,10 +221,39 @@ pub(crate) async fn handle_pairing(
             "[Pairing] Rejected: handshake payload missing required public key(s) or ciphertext"
                 .to_string(),
         );
-        s.fail_pairing();
-        return r#"{"status":"error","reason":"Missing public key or ciphertext"}"#
+        return r#"{"status":"error","reason":"Missing KEM ciphertext or client public key"}"#
             .to_string()
             .into_bytes();
+    }
+    if !check_post_nonce_global_rate_limit() {
+        s.add_log("[Pairing] Global pairing rate limit reached".to_string());
+        return r#"{"status":"error","reason":"Rate limited"}"#.to_string().into_bytes();
+    }
+
+    // Audit finding #24: transition to PendingKem and spawn bounded timeout
+    // ONLY after QR nonce authentication succeeds.
+    s.begin_pairing_attempt();
+
+    let timeout_state = s.clone();
+    let attempt_generation = s.get_pairing_generation();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(180)).await;
+        if timeout_state.get_pairing_generation() == attempt_generation
+            && timeout_state.pairing_phase() == PairingPhase::SasPending
+        {
+            timeout_state.timeout_pairing();
+            super::IS_SESSION_KEY_AUTHENTICATED.store(false, Ordering::Release);
+            timeout_state.set_connection_status("DISCONNECTED".to_string());
+            timeout_state.set_connection_color("red".to_string());
+            timeout_state
+                .add_log("[Pairing] SAS timeout — pending session cleared after 180s".to_string());
+            super::emit_app_event("pairing::timeout", serde_json::json!({ "pending": false }));
+        }
+    });
+
+    s.set_pending_client_cert_hash(peer_cert_hash.clone());
+    if let Some(ip) = peer_ip {
+        s.set_paired_peer_ip(ip.to_string());
     }
     if client_pk.len() != core_crypto::crypto::MLKEM768_PUBLIC_KEY_BYTES {
         s.add_log(format!(
@@ -485,5 +458,35 @@ mod tests {
         assert_eq!(state.pairing_phase(), PairingPhase::SasPending);
         assert!(state.is_pairing_pending());
         assert_eq!(state.get_sas_code(), "123456");
+    }
+
+    #[tokio::test]
+    async fn pre_auth_wrong_nonce_and_malformed_body_preserve_state_and_global_budget() {
+        let state = Arc::new(AppState::default());
+        let valid_nonce = "a1b2c3d4e5f60718293a4b5c6d7e8f90".to_string();
+        state.set_pending_pairing_nonce(valid_nonce.clone());
+        let initial_gen = state.get_pairing_generation();
+
+        // Simulate 250 unauthenticated wrong-nonce / malformed pairing probes from
+        // rotating EndpointIds exceeding PAIRING_GLOBAL_MAX (200).
+        for i in 0..250u32 {
+            let body = if i % 2 == 0 {
+                b"not-json".to_vec()
+            } else {
+                br#"{"pairing_nonce_hex":"wrong","ciphertext_hex":"00","client_pk_hex":"00","client_x25519_pk_hex":"00"}"#.to_vec()
+            };
+            let resp = handle_pairing(body, None, format!("spoofed-eid-{i}"), state.clone()).await;
+            let resp_str = String::from_utf8_lossy(&resp);
+            assert!(
+                resp_str.contains("Invalid JSON") || resp_str.contains("Pairing nonce mismatch")
+            );
+        }
+
+        // Neither pairing phase nor generation nor nonce should have been disturbed,
+        // and the post-nonce global budget must remain intact.
+        assert_eq!(state.pairing_phase(), PairingPhase::Idle);
+        assert_eq!(state.get_pairing_generation(), initial_gen);
+        assert_eq!(state.get_pending_pairing_nonce(), valid_nonce);
+        assert!(check_post_nonce_global_rate_limit());
     }
 }

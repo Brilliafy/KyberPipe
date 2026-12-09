@@ -586,6 +586,46 @@ pub async fn quic_send_relay_forward_impl(
     recv_mesh_body(&mut recv, len).await
 }
 
+/// Seal a payload under the target peer's relay E2E key, forward it blindly
+/// through a personal relay node, and authenticate & decrypt the response.
+pub async fn quic_send_e2e_relay_forward_impl(
+    relay_peer_id: &str,
+    target_peer_identity: &str,
+    target_endpoint_id: &str,
+    inner_stream_type: u8,
+    plaintext_payload: &[u8],
+) -> Result<Vec<u8>, KyberError> {
+    if !is_allowed_relay_inner_stream(inner_stream_type) {
+        return Err(KyberError::NetworkError(
+            "Stream type is not permitted for blind relay forwarding".into(),
+        ));
+    }
+    let node = ensure_client_mesh_node().await?;
+    let sender_eid = node.endpoint_id_string();
+    let (request_id, sealed_req) = crate::ratchet_ffi::ratchet_seal_relayed_request_impl(
+        target_peer_identity,
+        &sender_eid,
+        target_endpoint_id,
+        inner_stream_type,
+        plaintext_payload,
+    )?;
+    let sealed_resp = quic_send_relay_forward_impl(
+        relay_peer_id,
+        target_endpoint_id,
+        inner_stream_type,
+        &sealed_req,
+    )
+    .await?;
+    crate::ratchet_ffi::ratchet_open_relayed_response_impl(
+        target_peer_identity,
+        &sender_eid,
+        target_endpoint_id,
+        inner_stream_type,
+        &request_id,
+        &sealed_resp,
+    )
+}
+
 /// Helper used by desktop server/relay handlers for forwarding incoming envelopes.
 pub async fn forward_envelope_on_server(
     node: &IrohMeshNode,

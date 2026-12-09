@@ -8,10 +8,12 @@ use registry::with_ratchet_session;
 
 pub mod registry;
 pub mod rekey_ack;
+pub mod relay_e2e;
 pub mod sync;
 
 pub use registry::*;
 pub use rekey_ack::*;
+pub use relay_e2e::*;
 pub use sync::*;
 
 pub fn ratchet_encrypt_message_impl(

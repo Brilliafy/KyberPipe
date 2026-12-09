@@ -2,7 +2,9 @@ use crate::state::AppState;
 use tauri::State;
 
 fn read_copyq_clipboard() -> Result<String, String> {
-    let output = std::process::Command::new("copyq")
+    let bin = crate::commands::open::resolve_system_bin("copyq")
+        .ok_or_else(|| "copyq not found in standard system paths".to_string())?;
+    let output = std::process::Command::new(bin)
         .args(["read", "0"])
         .output()
         .map_err(|e| format!("Failed to execute copyq read: {e}"))?;
@@ -36,7 +38,9 @@ fn write_copyq_clipboard(text: &str) -> Result<(), String> {
         return Err("Clipboard payload contains null bytes".to_string());
     }
 
-    let mut child = std::process::Command::new("copyq")
+    let bin = crate::commands::open::resolve_system_bin("copyq")
+        .ok_or_else(|| "copyq not found in standard system paths".to_string())?;
+    let mut child = std::process::Command::new(bin)
         .args(["add", "-"])
         .stdin(std::process::Stdio::piped())
         .spawn()
@@ -159,7 +163,8 @@ pub fn read_real_clipboard(token: String) -> Result<String, String> {
 /// (e.g. KeePassXC, 1Password, Bitwarden, KDE Klipper secret flag).
 pub fn is_clipboard_marked_sensitive() -> bool {
     if std::env::var("WAYLAND_DISPLAY").is_ok()
-        && let Ok(output) = std::process::Command::new("wl-paste").arg("-l").output()
+        && let Some(bin) = crate::commands::open::resolve_system_bin("wl-paste")
+        && let Ok(output) = std::process::Command::new(bin).arg("-l").output()
         && output.status.success()
     {
         let targets = String::from_utf8_lossy(&output.stdout);
@@ -260,10 +265,11 @@ pub fn write_real_clipboard(
 pub fn read_clipboard_fallback() -> Result<String, String> {
     // Run each helper with a hard timeout — `wl-paste`/`xclip`/`xsel` block
     // forever on a headless session and would otherwise hang the poll handler.
-    let run = |args: Vec<String>| -> Option<String> {
+    let run = |bin_name: &str, args: &'static [&'static str]| -> Option<String> {
+        let bin = crate::commands::open::resolve_system_bin(bin_name)?;
         with_timeout(std::time::Duration::from_secs(3), move || {
-            std::process::Command::new(&args[0])
-                .args(&args[1..])
+            std::process::Command::new(bin)
+                .args(args)
                 .output()
                 .ok()
                 .and_then(|o| {
@@ -276,17 +282,12 @@ pub fn read_clipboard_fallback() -> Result<String, String> {
         })
         .flatten()
     };
-    for candidate in [
-        vec!["wl-paste".to_string(), "-n".to_string()],
-        vec![
-            "xclip".to_string(),
-            "-selection".to_string(),
-            "clipboard".to_string(),
-            "-o".to_string(),
-        ],
-        vec!["xsel".to_string(), "-o".to_string(), "-b".to_string()],
+    for (bin_name, args) in [
+        ("wl-paste", &["-n"][..]),
+        ("xclip", &["-selection", "clipboard", "-o"][..]),
+        ("xsel", &["-o", "-b"][..]),
     ] {
-        if let Some(text) = run(candidate)
+        if let Some(text) = run(bin_name, args)
             && !text.trim().is_empty()
         {
             return Ok(text);
@@ -324,66 +325,37 @@ fn wait_with_timeout(
 pub fn write_clipboard_fallback(text: &str) -> Result<(), String> {
     let mut last_err = None;
 
-    match std::process::Command::new("wl-copy")
-        .stdin(std::process::Stdio::piped())
-        .spawn()
-    {
-        Ok(mut child) => {
-            use std::io::Write;
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(text.as_bytes());
-            }
-            if let Some(status) = wait_with_timeout(&mut child, std::time::Duration::from_secs(5)) {
-                if status.success() {
-                    return Ok(());
+    for (bin_name, args) in [
+        ("wl-copy", &[][..]),
+        ("xclip", &["-selection", "clipboard"][..]),
+        ("xsel", &["-i", "-b"][..]),
+    ] {
+        let Some(bin) = crate::commands::open::resolve_system_bin(bin_name) else {
+            last_err = Some(format!("{bin_name} not found in standard system paths"));
+            continue;
+        };
+        match std::process::Command::new(bin)
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+        {
+            Ok(mut child) => {
+                use std::io::Write;
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(text.as_bytes());
                 }
-            } else {
-                last_err = Some("wl-copy timed out (no display session)".to_string());
-            }
-        }
-        Err(e) => last_err = Some(e.to_string()),
-    }
-
-    match std::process::Command::new("xclip")
-        .args(["-selection", "clipboard"])
-        .stdin(std::process::Stdio::piped())
-        .spawn()
-    {
-        Ok(mut child) => {
-            use std::io::Write;
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(text.as_bytes());
-            }
-            if let Some(status) = wait_with_timeout(&mut child, std::time::Duration::from_secs(5)) {
-                if status.success() {
-                    return Ok(());
+                if let Some(status) =
+                    wait_with_timeout(&mut child, std::time::Duration::from_secs(5))
+                {
+                    if status.success() {
+                        return Ok(());
+                    }
+                } else {
+                    last_err = Some(format!("{bin_name} timed out (no display session)"));
                 }
-            } else {
-                last_err = Some("xclip timed out (no display session)".to_string());
             }
+            Err(e) => last_err = Some(e.to_string()),
         }
-        Err(e) => last_err = Some(e.to_string()),
-    }
-
-    match std::process::Command::new("xsel")
-        .args(["-i", "-b"])
-        .stdin(std::process::Stdio::piped())
-        .spawn()
-    {
-        Ok(mut child) => {
-            use std::io::Write;
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(text.as_bytes());
-            }
-            if let Some(status) = wait_with_timeout(&mut child, std::time::Duration::from_secs(5)) {
-                if status.success() {
-                    return Ok(());
-                }
-            } else {
-                last_err = Some("xsel timed out (no display session)".to_string());
-            }
-        }
-        Err(e) => last_err = Some(e.to_string()),
     }
 
     write_copyq_clipboard(text).map_err(|e| {

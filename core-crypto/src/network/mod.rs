@@ -20,7 +20,7 @@ pub use mdns::{
 pub use path_migration::PathMigrationManager;
 pub use tor_proxy::{
     ArtiTorProxy, active_tor_proxy_url, default_arti_dirs, ensure_tor_shield_started,
-    is_disallowed_ip, stop_tor_shield,
+    is_disallowed_ip, sanitize_proxy_url, stop_tor_shield,
 };
 
 #[cfg(test)]
