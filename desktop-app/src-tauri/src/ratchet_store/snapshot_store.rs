@@ -189,7 +189,7 @@ pub fn remove_ratchet_session_for_peer(peer_id: &str) {
         if obj.is_empty() {
             let _ = std::fs::remove_file(watermark_path());
         } else if let Ok(json) = serde_json::to_string(&v) {
-            let _ = std::fs::write(watermark_path(), json);
+            let _ = crate::state::persist::atomic_write(&watermark_path(), json.as_bytes());
         }
     }
 }

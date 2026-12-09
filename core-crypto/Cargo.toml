@@ -69,3 +69,6 @@ uniffi = { version = "0.33", features = ["cli", "tokio"] }
 directories = "6.0"
 # OS secure keyring for storing certificate hashes and session metadata
 keyring = "4.2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

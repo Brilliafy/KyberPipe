@@ -11,6 +11,9 @@ use std::sync::Arc;
 
 #[test]
 fn pairing_poll_clipboard_roundtrip() {
+    let _store_guard = crate::ratchet_store::TEST_RATCHET_STORE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     reset_server_mesh_identity();
     if let Some(dirs) = directories::ProjectDirs::from("io", "github", "KyberPipe") {
         for name in [

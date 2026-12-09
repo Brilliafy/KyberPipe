@@ -60,6 +60,19 @@ fn rotate_270(luma: &[u8], w: usize, h: usize) -> Vec<u8> {
     out
 }
 
+/// Bounds-checked pure-Rust QR grayscale decoder entry point. Rejects zero
+/// or oversized dimensions (`> 4096`) and short buffers without panicking.
+pub fn decode_qr_luma(luma: &[u8], w: usize, h: usize) -> Option<String> {
+    if w == 0 || h == 0 || w > 4096 || h > 4096 {
+        return None;
+    }
+    let required = w.checked_mul(h)?;
+    if luma.len() < required {
+        return None;
+    }
+    try_decode(luma, w, h)
+}
+
 fn try_decode(luma: &[u8], w: usize, h: usize) -> Option<String> {
     let mut img = rqrr::PreparedImage::prepare_from_greyscale(w, h, |x, y| luma[y * w + x]);
     let grids = img.detect_grids();
