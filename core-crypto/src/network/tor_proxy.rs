@@ -223,15 +223,11 @@ pub fn is_disallowed_ip(ip: IpAddr) -> bool {
                 return is_disallowed_ip(IpAddr::V4(v4));
             }
             // Teredo (2001:0000::/32), Documentation (2001:0db8::/32), Benchmarking (2001:0002::/48), Discard (0100::/64)
-            if (v6.segments()[0] == 0x2001
+            (v6.segments()[0] == 0x2001
                 && (v6.segments()[1] == 0x0000
                     || v6.segments()[1] == 0x0DB8
                     || v6.segments()[1] == 0x0002))
                 || (v6.segments()[0] == 0x0100 && v6.segments()[1] == 0)
-            {
-                return true;
-            }
-            false
         }
     }
 }
