@@ -163,26 +163,30 @@ fn validate_pairing_payload(data: &str) -> bool {
     if limited.read_to_end(&mut out).is_err() || out.len() as u64 > MAX_DECOMPRESSED_PAYLOAD_BYTES {
         return false;
     }
-    let Ok(json) = serde_json::from_slice::<serde_json::Value>(&out) else {
+    #[derive(serde::Deserialize)]
+    struct DeepLinkPairingPayload {
+        #[serde(default)]
+        pairing_nonce_hex: String,
+        #[serde(default)]
+        server_cert_hash: String,
+        #[serde(default)]
+        endpoint_id: String,
+    }
+    let Ok(json) = crate::bounded_json::parse_bounded_json::<DeepLinkPairingPayload>(
+        &out,
+        MAX_DECOMPRESSED_PAYLOAD_BYTES as usize,
+        crate::bounded_json::DEFAULT_MAX_JSON_DEPTH,
+    ) else {
         return false;
     };
-    let nonce = json
-        .get("pairing_nonce_hex")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let cert_hash = json
-        .get("server_cert_hash")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
+    let nonce = json.pairing_nonce_hex.as_str();
+    let cert_hash = json.server_cert_hash.as_str();
     let nonce_ok =
         !nonce.is_empty() && nonce.len() == 32 && nonce.chars().all(|c| c.is_ascii_hexdigit());
     let cert_ok = !cert_hash.is_empty()
         && cert_hash.len() == 64
         && cert_hash.chars().all(|c| c.is_ascii_hexdigit());
-    let endpoint_id = json
-        .get("endpoint_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
+    let endpoint_id = json.endpoint_id.as_str();
     let endpoint_ok = endpoint_id.is_empty() || endpoint_id.eq_ignore_ascii_case(cert_hash);
     nonce_ok && cert_ok && endpoint_ok
 }

@@ -390,20 +390,25 @@ pub fn ratchet_session_watermark_impl(
 pub fn ratchet_snapshot_watermark_impl(
     data: &[u8],
 ) -> Result<Option<RatchetWatermark>, KyberError> {
-    let v: serde_json::Value =
+    #[derive(serde::Deserialize)]
+    struct PartialSnapshotWatermark {
+        ratchet_generation: Option<u64>,
+        send_message_count: Option<u64>,
+        recv_message_count: Option<u64>,
+        #[serde(default)]
+        pairing_epoch: u64,
+    }
+    let v: PartialSnapshotWatermark =
         serde_json::from_slice(data).map_err(|e| KyberError::SerializationError(e.to_string()))?;
-    let Some(generation) = v.get("ratchet_generation").and_then(|g| g.as_u64()) else {
+    let (Some(generation), Some(send), Some(recv)) = (
+        v.ratchet_generation,
+        v.send_message_count,
+        v.recv_message_count,
+    ) else {
         return Ok(None);
     };
-    let Some(send) = v.get("send_message_count").and_then(|g| g.as_u64()) else {
-        return Ok(None);
-    };
-    let Some(recv) = v.get("recv_message_count").and_then(|g| g.as_u64()) else {
-        return Ok(None);
-    };
-    let epoch = v.get("pairing_epoch").and_then(|g| g.as_u64()).unwrap_or(0);
     Ok(Some(RatchetWatermark {
-        pairing_epoch: epoch,
+        pairing_epoch: v.pairing_epoch,
         ratchet_generation: generation as u32,
         send_message_count: send,
         recv_message_count: recv,

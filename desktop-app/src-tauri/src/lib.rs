@@ -1,3 +1,4 @@
+mod bounded_json;
 mod commands;
 mod executor;
 mod handlers;
@@ -131,8 +132,23 @@ fn scrub_ips(input: &str) -> String {
     output
 }
 
+fn harden_process_security() {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        // Prevent same-UID ptrace / /proc/<pid>/mem inspection of key material
+        // and suppress core dumps containing Double Ratchet secrets.
+        libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+        let zero_core = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        libc::setrlimit(libc::RLIMIT_CORE, &zero_core);
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    harden_process_security();
     // Check for sandbox/worker mode before starting the full Tauri app.
     // These flags are used when the app re-spawns itself as a subprocess
     // for isolated Boa JS execution.
@@ -147,13 +163,27 @@ pub fn run() {
         // Legacy one-shot sandbox mode: read JSON from stdin, execute, write result.
         executor::apply_worker_rlimits();
         use std::io::Read;
-        let mut input = String::new();
-        std::io::stdin().read_to_string(&mut input).ok();
-        let req: serde_json::Value = serde_json::from_str(&input).unwrap_or_default();
-        let script = req["script"].as_str().unwrap_or("");
-        let lux = req["lux"].as_f64().unwrap_or(0.0);
-        let feed = req["feed"].as_str().unwrap_or("");
-        let result = executor::run_boa_sandboxed_script(script, lux, feed);
+        let mut input = Vec::new();
+        std::io::stdin()
+            .take((bounded_json::DEFAULT_MAX_JSON_BYTES + 1) as u64)
+            .read_to_end(&mut input)
+            .ok();
+        #[derive(serde::Deserialize, Default)]
+        struct BoaSandboxReq {
+            #[serde(default)]
+            script: String,
+            #[serde(default)]
+            lux: f64,
+            #[serde(default)]
+            feed: String,
+        }
+        let req = bounded_json::parse_bounded_json::<BoaSandboxReq>(
+            &input,
+            bounded_json::DEFAULT_MAX_JSON_BYTES,
+            bounded_json::DEFAULT_MAX_JSON_DEPTH,
+        )
+        .unwrap_or_default();
+        let result = executor::run_boa_sandboxed_script(&req.script, req.lux, &req.feed);
         println!("{}", serde_json::to_string(&result).unwrap_or_default());
         return;
     }

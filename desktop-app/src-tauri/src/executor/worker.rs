@@ -17,10 +17,112 @@ const MAX_POOL_SIZE: usize = 4;
 /// subsystem can never wedge on a hung worker.
 const EXECUTION_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Apply hard resource limits (RLIMIT_AS / RLIMIT_CPU) to a WORKER child
-/// process. Called at the top of `run_boa_worker_loop` and the one-shot
-/// `--boa-sandbox` mode — never in the main app process, because RLIMIT_AS is
-/// per-process and would cap the entire application (audit finding #16).
+#[cfg(target_os = "linux")]
+fn apply_landlock_sandbox() {
+    use landlock::{ABI, Access, AccessFs, AccessNet, Ruleset, RulesetAttr, RulesetStatus, Scope};
+
+    let abi = ABI::V6;
+    let res = Ruleset::default()
+        .handle_access(AccessFs::from_all(abi))
+        .and_then(|r| r.handle_access(AccessNet::from_all(abi)))
+        .and_then(|r| r.scope(Scope::AbstractUnixSocket))
+        .and_then(|r| r.scope(Scope::Signal))
+        .and_then(|r| r.create())
+        .and_then(|c| c.restrict_self());
+
+    match res {
+        Ok(status) => match status.ruleset {
+            RulesetStatus::FullyEnforced | RulesetStatus::PartiallyEnforced => {}
+            RulesetStatus::NotEnforced => {
+                tracing::warn!(
+                    "[Boa Sandbox] Kernel does not support Landlock — continuing with rlimits/seccomp"
+                );
+            }
+        },
+        Err(e) => {
+            tracing::warn!("[Boa Sandbox] Landlock restriction skipped/unsupported: {e}");
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn apply_seccomp_sandbox() -> Result<(), String> {
+    use seccompiler::{BpfProgram, SeccompAction, SeccompFilter};
+    use std::collections::BTreeMap;
+
+    let mut rules: BTreeMap<i64, Vec<seccompiler::SeccompRule>> = BTreeMap::new();
+    let allowed_syscalls: &[i64] = &[
+        libc::SYS_read,
+        libc::SYS_write,
+        libc::SYS_readv,
+        libc::SYS_writev,
+        libc::SYS_close,
+        libc::SYS_lseek,
+        libc::SYS_fstat,
+        libc::SYS_newfstatat,
+        libc::SYS_statx,
+        libc::SYS_brk,
+        libc::SYS_mmap,
+        libc::SYS_mprotect,
+        libc::SYS_munmap,
+        libc::SYS_madvise,
+        libc::SYS_futex,
+        libc::SYS_clock_gettime,
+        libc::SYS_clock_nanosleep,
+        libc::SYS_nanosleep,
+        libc::SYS_getrandom,
+        libc::SYS_rt_sigreturn,
+        libc::SYS_rt_sigaction,
+        libc::SYS_rt_sigprocmask,
+        libc::SYS_sigaltstack,
+        libc::SYS_restart_syscall,
+        libc::SYS_sched_yield,
+        libc::SYS_sched_getaffinity,
+        libc::SYS_getpid,
+        libc::SYS_gettid,
+        libc::SYS_getuid,
+        libc::SYS_geteuid,
+        libc::SYS_getgid,
+        libc::SYS_getegid,
+        libc::SYS_getrlimit,
+        libc::SYS_prlimit64,
+        libc::SYS_sysinfo,
+        libc::SYS_rseq,
+        libc::SYS_set_robust_list,
+        libc::SYS_fcntl,
+        libc::SYS_ioctl,
+        libc::SYS_getcwd,
+        libc::SYS_prctl,
+        libc::SYS_tgkill,
+        libc::SYS_exit,
+        libc::SYS_exit_group,
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_arch_prctl,
+    ];
+    for &sys in allowed_syscalls {
+        rules.insert(sys, vec![]);
+    }
+
+    let arch = std::env::consts::ARCH
+        .try_into()
+        .map_err(|e| format!("Unsupported seccomp arch: {e:?}"))?;
+    let filter: BpfProgram = SeccompFilter::new(
+        rules,
+        SeccompAction::KillProcess,
+        SeccompAction::Allow,
+        arch,
+    )
+    .map_err(|e| format!("SeccompFilter build failed: {e}"))?
+    .try_into()
+    .map_err(|e| format!("Seccomp BPF compile failed: {e}"))?;
+
+    seccompiler::apply_filter(&filter).map_err(|e| format!("seccompiler::apply_filter failed: {e}"))
+}
+
+/// Apply hard OS isolation + resource limits to a WORKER child process.
+/// Called at the top of `run_boa_worker_loop` and the one-shot
+/// `--boa-sandbox` mode — never in the main app process, because `RLIMIT_AS`
+/// and deny-all Landlock/seccomp would lock down the full application.
 pub fn apply_worker_rlimits() {
     #[cfg(unix)]
     unsafe {
@@ -36,6 +138,36 @@ pub fn apply_worker_rlimits() {
             rlim_max: 15,
         };
         libc::setrlimit(libc::RLIMIT_CPU, &cpu_limit);
+        // Never write core dumps or arbitrary files, and bound descriptors.
+        let zero_limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        libc::setrlimit(libc::RLIMIT_CORE, &zero_limit);
+        libc::setrlimit(libc::RLIMIT_FSIZE, &zero_limit);
+        let nofile_limit = libc::rlimit {
+            rlim_cur: 16,
+            rlim_max: 16,
+        };
+        libc::setrlimit(libc::RLIMIT_NOFILE, &nofile_limit);
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        unsafe {
+            libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+            libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+            let nproc_limit = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            libc::setrlimit(libc::RLIMIT_NPROC, &nproc_limit);
+        }
+        apply_landlock_sandbox();
+        if let Err(e) = apply_seccomp_sandbox() {
+            tracing::error!("[Boa Sandbox] Fatal: seccomp enforcement failed: {e}");
+            std::process::abort();
+        }
     }
 }
 
@@ -57,11 +189,6 @@ impl BoaWorker {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .env_clear()
-            .env("DISPLAY", std::env::var("DISPLAY").unwrap_or_default())
-            .env(
-                "WAYLAND_DISPLAY",
-                std::env::var("WAYLAND_DISPLAY").unwrap_or_default(),
-            )
             .spawn()
             .map_err(|e| format!("Failed to spawn Boa worker: {e}"))?;
 
@@ -260,11 +387,6 @@ fn fallback_in_process(script_code: &str, lux: f64, feed_data: &str) -> ScriptEx
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env_clear()
-        .env("DISPLAY", std::env::var("DISPLAY").unwrap_or_default())
-        .env(
-            "WAYLAND_DISPLAY",
-            std::env::var("WAYLAND_DISPLAY").unwrap_or_default(),
-        )
         .spawn()
     {
         Ok(c) => c,
@@ -338,13 +460,21 @@ pub fn run_boa_worker_loop() {
             writer.flush().ok();
             continue;
         }
-        let result = match serde_json::from_str::<serde_json::Value>(line) {
-            Ok(req) => {
-                let script = req["script"].as_str().unwrap_or("");
-                let lux = req["lux"].as_f64().unwrap_or(0.0);
-                let feed = req["feed"].as_str().unwrap_or("");
-                run_boa_inner(script, lux, feed)
-            }
+        #[derive(serde::Deserialize)]
+        struct BoaWorkerReq {
+            #[serde(default)]
+            script: String,
+            #[serde(default)]
+            lux: f64,
+            #[serde(default)]
+            feed: String,
+        }
+        let result = match crate::bounded_json::parse_bounded_json::<BoaWorkerReq>(
+            line.as_bytes(),
+            crate::bounded_json::DEFAULT_MAX_JSON_BYTES,
+            crate::bounded_json::DEFAULT_MAX_JSON_DEPTH,
+        ) {
+            Ok(req) => run_boa_inner(&req.script, req.lux, &req.feed),
             Err(e) => ScriptExecutionResult {
                 success: false,
                 output: format!("Invalid request: {e}"),
@@ -355,5 +485,91 @@ pub fn run_boa_worker_loop() {
         let _ = writer.write_all(response.as_bytes());
         let _ = writer.write_all(b"\n");
         writer.flush().ok();
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod sandbox_tests {
+    use super::*;
+
+    #[test]
+    fn worker_executes_boa_js_inside_landlock_and_seccomp_jail() {
+        if std::env::var_os("KYBERPIPE_TEST_JAILED_BOA").is_some() {
+            apply_worker_rlimits();
+            let res = run_boa_inner("log('jailed'); getAmbientLight() + 2", 40.0, "ok");
+            assert!(res.success, "Boa eval failed inside jail: {}", res.output);
+            assert_eq!(res.output, "42");
+            assert_eq!(res.logs, vec!["\"jailed\""]);
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        let status = Command::new(exe)
+            .args([
+                "--exact",
+                "executor::worker::sandbox_tests::worker_executes_boa_js_inside_landlock_and_seccomp_jail",
+                "--nocapture",
+            ])
+            .env("KYBERPIPE_TEST_JAILED_BOA", "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "jailed Boa probe failed: {status:?}");
+    }
+
+    #[test]
+    fn landlock_blocks_filesystem_and_network_in_worker() {
+        if std::env::var_os("KYBERPIPE_TEST_LANDLOCK").is_some() {
+            unsafe {
+                libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+                libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+            }
+            apply_landlock_sandbox();
+            let err = std::fs::read("/etc/passwd").unwrap_err();
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::PermissionDenied,
+                "Landlock must block /etc/passwd reads with EACCES"
+            );
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        let status = Command::new(exe)
+            .args([
+                "--exact",
+                "executor::worker::sandbox_tests::landlock_blocks_filesystem_and_network_in_worker",
+                "--nocapture",
+            ])
+            .env("KYBERPIPE_TEST_LANDLOCK", "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "Landlock child probe failed: {status:?}");
+    }
+
+    #[test]
+    fn seccomp_kills_worker_attempting_forbidden_syscall() {
+        if std::env::var_os("KYBERPIPE_TEST_SECCOMP_KILL").is_some() {
+            apply_worker_rlimits();
+            // Directly invoke a disallowed network syscall (socket) to verify
+            // seccomp terminates the process via SIGSYS rather than relying on
+            // RLIMIT_NPROC rejecting clone in userspace.
+            unsafe {
+                libc::syscall(libc::SYS_socket, libc::AF_INET, libc::SOCK_STREAM, 0);
+            }
+            panic!("forbidden syscall must be terminated by seccomp");
+        }
+        use std::os::unix::process::ExitStatusExt;
+        let exe = std::env::current_exe().unwrap();
+        let status = Command::new(exe)
+            .args([
+                "--exact",
+                "executor::worker::sandbox_tests::seccomp_kills_worker_attempting_forbidden_syscall",
+            ])
+            .env("KYBERPIPE_TEST_SECCOMP_KILL", "1")
+            .status()
+            .unwrap();
+        assert_eq!(
+            status.signal(),
+            Some(libc::SIGSYS),
+            "seccomp must kill worker with SIGSYS on forbidden syscall (status: {status:?})"
+        );
     }
 }

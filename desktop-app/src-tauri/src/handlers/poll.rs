@@ -166,59 +166,35 @@ fn read_local_state(s: &AppState) -> (String, bool, serde_json::Value, serde_jso
 /// (authenticating the sender), verifies the packet type, and only then resyncs
 /// the receiving chain (audit finding #4 — the plaintext counter is NEVER
 /// acted on, and resync is rate-limited / budget-bounded / generation-aware).
-fn peer_sync_packet(body: &[u8]) -> Option<Vec<u8>> {
-    if body.is_empty() {
-        return None;
-    }
-    let v = serde_json::from_slice::<serde_json::Value>(body).ok()?;
-    let sync = v.get("sync")?;
-    let tlv_b64 = sync.get("tlv_b64")?.as_str()?;
+#[derive(serde::Deserialize, Default)]
+struct PollTlvField {
+    tlv_b64: Option<String>,
+}
+
+#[derive(serde::Deserialize, Default)]
+struct PollRequestEnvelope {
+    #[serde(default)]
+    need_sync: bool,
+    sync: Option<PollTlvField>,
+    rekey_ack_encrypted: Option<PollTlvField>,
+    poll_auth: Option<PollTlvField>,
+}
+
+fn decode_tlv_field(field: Option<&PollTlvField>) -> Option<Vec<u8>> {
+    let tlv_b64 = field?.tlv_b64.as_deref()?;
     base64::Engine::decode(&base64::engine::general_purpose::STANDARD, tlv_b64).ok()
 }
 
-/// Whether the peer's poll REQUEST explicitly asked for a Synchronize carrier
-/// (audit finding #16). The phone sets `need_sync` when its receive chain
-/// actually needs realignment (a decrypt gap, or a slow heartbeat); the
-/// desktop then attaches its ratchet-encrypted Synchronize packet — advancing
-/// its OWN send chain — ONLY when asked. The legacy unconditional carrier
-/// advanced the desktop's send chain at least once per poll (~34,560
-/// positions/day), firing a rekey every ~4 minutes forever and generating
-/// continuous two-sided race pressure.
-fn peer_requested_sync(body: &[u8]) -> bool {
+fn parse_poll_request_envelope(body: &[u8]) -> PollRequestEnvelope {
     if body.is_empty() {
-        return false;
+        return PollRequestEnvelope::default();
     }
-    serde_json::from_slice::<serde_json::Value>(body)
-        .ok()
-        .and_then(|v| v.get("need_sync").and_then(|x| x.as_bool()))
-        .unwrap_or(false)
-}
-
-/// Parse the peer's poll REQUEST body for an ENCRYPTED `RekeyAck` TLV — the
-/// phone's outbound RekeyAck channel (audit finding #1). The phone attaches
-/// its ack of OUR outgoing proposal to the poll request; we decrypt it
-/// rekey-aware and commit the proposal.
-fn peer_rekey_ack_packet(body: &[u8]) -> Option<Vec<u8>> {
-    if body.is_empty() {
-        return None;
-    }
-    let v = serde_json::from_slice::<serde_json::Value>(body).ok()?;
-    let ack = v.get("rekey_ack_encrypted")?;
-    let tlv_b64 = ack.get("tlv_b64")?.as_str()?;
-    base64::Engine::decode(&base64::engine::general_purpose::STANDARD, tlv_b64).ok()
-}
-
-/// Parse an authenticated `Ping` TLV carried by relayed `STREAM_POLL` requests
-/// when neither `sync` nor `rekey_ack_encrypted` is present, preventing a
-/// compromised relay peer from spoofing `sender_endpoint_id` on `STREAM_RELAY_DELIVER`.
-fn peer_poll_auth_packet(body: &[u8]) -> Option<Vec<u8>> {
-    if body.is_empty() {
-        return None;
-    }
-    let v = serde_json::from_slice::<serde_json::Value>(body).ok()?;
-    let auth = v.get("poll_auth")?;
-    let tlv_b64 = auth.get("tlv_b64")?.as_str()?;
-    base64::Engine::decode(&base64::engine::general_purpose::STANDARD, tlv_b64).ok()
+    crate::bounded_json::parse_bounded_json::<PollRequestEnvelope>(
+        body,
+        crate::bounded_json::DEFAULT_MAX_JSON_BYTES,
+        crate::bounded_json::DEFAULT_MAX_JSON_DEPTH,
+    )
+    .unwrap_or_default()
 }
 
 /// Dirty-flag gate for ratchet persistence (audit finding #11). The legacy
@@ -310,7 +286,7 @@ async fn build_poll_response(
     base: serde_json::Value,
     need_sync: bool,
     relayed: bool,
-    body: Vec<u8>,
+    req: PollRequestEnvelope,
 ) -> serde_json::Value {
     let peer = peer_id.to_string();
 
@@ -328,7 +304,7 @@ async fn build_poll_response(
         let mut ack_authenticated = false;
         let mut poll_auth_authenticated = false;
         if !peer.is_empty() {
-            if let Some(data) = peer_sync_packet(&body) {
+            if let Some(data) = decode_tlv_field(req.sync.as_ref()) {
                 match core_crypto::ratchet_process_synchronize(peer.clone(), data) {
                     Ok(skipped) => {
                         sync_authenticated = true;
@@ -348,7 +324,7 @@ async fn build_poll_response(
             // proposal to the poll request. Processing it commits our outgoing
             // rekey; without this channel the desktop's
             // rekey_pending_confirm_queue would stay occupied forever.
-            if let Some(data) = peer_rekey_ack_packet(&body) {
+            if let Some(data) = decode_tlv_field(req.rekey_ack_encrypted.as_ref()) {
                 match core_crypto::ratchet_process_rekey_ack_binary(peer.clone(), data) {
                     Ok(applied) => {
                         ack_authenticated = true;
@@ -363,7 +339,7 @@ async fn build_poll_response(
                     }
                 }
             }
-            if let Some(data) = peer_poll_auth_packet(&body) {
+            if let Some(data) = decode_tlv_field(req.poll_auth.as_ref()) {
                 match core_crypto::ratchet_decrypt_message_binary(peer.clone(), data) {
                     Ok(pt) => {
                         if let Ok(core_crypto::packets::KyberMessage::Ping { .. }) =
@@ -555,12 +531,13 @@ async fn handle_poll_inner(
     // desktop then attaches its Synchronize carrier ONLY in that case — never
     // unconditionally — decoupling the sync HEARTBEAT from sync RECOVERY and
     // removing the per-poll send-chain advance + the rate-limit collisions.
-    let need_sync = peer_requested_sync(&body);
+    let req = parse_poll_request_envelope(&body);
+    let need_sync = req.need_sync;
     // AUDIT #8: ALL ratchet-mutating work (consuming the peer's sync/ack and
     // generating our ack/sync payloads) happens inside the single
     // spawn_blocking closure in build_poll_response — never on this accept-loop
     // async task.
-    let resp = build_poll_response(&peer_id, base, need_sync, relayed, body).await;
+    let resp = build_poll_response(&peer_id, base, need_sync, relayed, req).await;
     serde_json::to_string(&resp)
         .unwrap_or_default()
         .into_bytes()

@@ -1,0 +1,13 @@
+# RustSec advisories ignored only when upstream-pinned with zero patched
+# release available. Review quarterly; remove entries as soon as arti-client
+# updates its transitive dependencies.
+[advisories]
+ignore = [
+    # Marvin attack on rsa 0.9.10 pulled transitively by arti-client 0.49.0
+    # (tor-llcrypto / tor-key-forge / ssh-key-fork-arti). No upstream >=0.10
+    # compatible arti-client release exists yet; KyberPipe itself does not use RSA.
+    "RUSTSEC-2023-0071",
+    # crypto-bigint 0.5.5 pulled transitively by arti-client 0.49.0 ->
+    # ssh-key-fork-arti 0.6.7 -> elliptic-curve 0.13.8.
+    "RUSTSEC-2026-0387",
+]

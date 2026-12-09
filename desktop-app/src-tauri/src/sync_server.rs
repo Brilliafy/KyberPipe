@@ -812,15 +812,19 @@ pub async fn run_server_dispatch(
                                 if sent.is_ok()
                                     && let Some(ack_peer) = ack_peer_id
                                 {
+                                    #[derive(serde::Deserialize)]
+                                    struct StatusOnly {
+                                        status: Option<String>,
+                                    }
                                     let poll_ok =
-                                        serde_json::from_slice::<serde_json::Value>(&response.body)
-                                            .ok()
-                                            .and_then(|v| {
-                                                v.get("status")
-                                                    .and_then(|s| s.as_str())
-                                                    .map(|s| s != "error")
-                                            })
-                                            .unwrap_or(true);
+                                        crate::bounded_json::parse_bounded_json::<StatusOnly>(
+                                            &response.body,
+                                            crate::bounded_json::DEFAULT_MAX_JSON_BYTES,
+                                            crate::bounded_json::DEFAULT_MAX_JSON_DEPTH,
+                                        )
+                                        .ok()
+                                        .and_then(|v| v.status.map(|s| s != "error"))
+                                        .unwrap_or(true);
                                     if poll_ok {
                                         let _ = core_crypto::ratchet_consume_rekey_ack(ack_peer);
                                     }

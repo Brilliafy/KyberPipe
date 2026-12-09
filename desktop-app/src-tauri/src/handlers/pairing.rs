@@ -171,8 +171,11 @@ pub(crate) async fn handle_pairing(
                 .into_bytes();
         }
     } else {
-        let body_str = String::from_utf8_lossy(&body);
-        let req = match serde_json::from_str::<PairingRequest>(&body_str) {
+        let req = match crate::bounded_json::parse_bounded_json::<PairingRequest>(
+            &body,
+            crate::bounded_json::DEFAULT_MAX_JSON_BYTES,
+            crate::bounded_json::DEFAULT_MAX_JSON_DEPTH,
+        ) {
             Ok(r) => r,
             Err(_) => {
                 return r#"{"status":"error","reason":"Invalid JSON"}"#.to_string().into_bytes();

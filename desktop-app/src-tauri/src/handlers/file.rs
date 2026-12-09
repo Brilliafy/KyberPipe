@@ -41,14 +41,19 @@ fn sanitize_filename(name: &str) -> Option<String> {
     Some(file_name.to_string())
 }
 
-/// Resolves user's Downloads directory safely.
+/// Resolves user's Downloads directory safely (scoped to `Downloads/KyberPipe` inside Flatpak).
 fn get_download_dir() -> PathBuf {
-    directories::UserDirs::new()
+    let base = directories::UserDirs::new()
         .and_then(|u| u.download_dir().map(|d| d.to_path_buf()))
         .unwrap_or_else(|| {
             let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
             PathBuf::from(home).join("Downloads")
-        })
+        });
+    if crate::portal::is_flatpak() {
+        base.join("KyberPipe")
+    } else {
+        base
+    }
 }
 
 /// Atomically reserve and open a unique destination file in Downloads using
@@ -131,27 +136,43 @@ pub(crate) async fn handle_file(body: Vec<u8>, peer_id: String, state: Arc<AppSt
         }
     };
 
-    let val: serde_json::Value = match serde_json::from_str(&decrypted) {
+    #[derive(serde::Deserialize)]
+    struct FileChunkPayload {
+        action: Option<String>,
+        transfer_id: Option<String>,
+        file_name: Option<String>,
+        #[serde(default)]
+        file_size: u64,
+        chunk_index: Option<u32>,
+        total_chunks: Option<u32>,
+        #[serde(default)]
+        sha256: String,
+        #[serde(default)]
+        data_b64: String,
+    }
+
+    let val = match crate::bounded_json::parse_bounded_json::<FileChunkPayload>(
+        decrypted.as_bytes(),
+        crate::bounded_json::DEFAULT_MAX_JSON_BYTES,
+        crate::bounded_json::DEFAULT_MAX_JSON_DEPTH,
+    ) {
         Ok(v) => v,
         Err(e) => {
-            return serde_json::json!({"status": "error", "reason": format!("Invalid JSON: {e}")})
+            return serde_json::json!({"status": "error", "reason": e})
                 .to_string()
                 .into_bytes();
         }
     };
 
-    let action = val
-        .get("action")
-        .and_then(|v| v.as_str())
-        .unwrap_or("chunk");
+    let action = val.action.as_deref().unwrap_or("chunk");
     if action != "chunk" {
         return serde_json::json!({"status":"error","reason":"Unknown file action"})
             .to_string()
             .into_bytes();
     }
 
-    let transfer_id = match val.get("transfer_id").and_then(|v| v.as_str()) {
-        Some(id) if !id.is_empty() && id.len() <= 128 => id.to_string(),
+    let transfer_id = match val.transfer_id {
+        Some(id) if !id.is_empty() && id.len() <= 128 => id,
         _ => {
             return r#"{"status":"error","reason":"Missing or invalid transfer_id"}"#
                 .to_string()
@@ -159,7 +180,7 @@ pub(crate) async fn handle_file(body: Vec<u8>, peer_id: String, state: Arc<AppSt
         }
     };
 
-    let raw_name = match val.get("file_name").and_then(|v| v.as_str()) {
+    let raw_name = match val.file_name.as_deref() {
         Some(n) => n,
         None => {
             return r#"{"status":"error","reason":"Missing file_name"}"#
@@ -177,22 +198,14 @@ pub(crate) async fn handle_file(body: Vec<u8>, peer_id: String, state: Arc<AppSt
         }
     };
 
-    let file_size = val.get("file_size").and_then(|v| v.as_u64()).unwrap_or(0);
+    let file_size = val.file_size;
     if file_size > MAX_TRANSFER_BYTES {
         return r#"{"status":"error","reason":"File size exceeds 1 GiB limit"}"#
             .to_string()
             .into_bytes();
     }
 
-    let chunk_index = val
-        .get("chunk_index")
-        .and_then(|v| v.as_u64())
-        .and_then(|v| u32::try_from(v).ok());
-    let total_chunks = val
-        .get("total_chunks")
-        .and_then(|v| v.as_u64())
-        .and_then(|v| u32::try_from(v).ok());
-    let (Some(chunk_index), Some(total_chunks)) = (chunk_index, total_chunks) else {
+    let (Some(chunk_index), Some(total_chunks)) = (val.chunk_index, val.total_chunks) else {
         return r#"{"status":"error","reason":"Invalid chunk index or count"}"#
             .to_string()
             .into_bytes();
@@ -203,20 +216,15 @@ pub(crate) async fn handle_file(body: Vec<u8>, peer_id: String, state: Arc<AppSt
             .into_bytes();
     }
 
-    let expected_sha256 = val
-        .get("sha256")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_lowercase();
+    let expected_sha256 = val.sha256.to_lowercase();
     if expected_sha256.len() != 64 || !expected_sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
         return r#"{"status":"error","reason":"Missing or invalid sha256 checksum"}"#
             .to_string()
             .into_bytes();
     }
 
-    let data_b64 = val.get("data_b64").and_then(|v| v.as_str()).unwrap_or("");
     let chunk_data =
-        match base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data_b64) {
+        match base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &val.data_b64) {
             Ok(d) => d,
             Err(_) => {
                 return r#"{"status":"error","reason":"Invalid base64 chunk"}"#
